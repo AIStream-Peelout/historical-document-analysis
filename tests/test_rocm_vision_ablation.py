@@ -1,0 +1,456 @@
+"""Unit and integration tests for the ROCm Qwen3-VL-8B vision/merger ablation package."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Dict, List, Tuple
+
+import pytest
+import torch
+from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
+from torch import nn
+from transformers import Trainer, TrainingArguments, get_cosine_schedule_with_warmup
+
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.config import (
+    CANONICAL_ORDER_SEED,
+    CANONICAL_ORDER_SHA256,
+    MERGER_MODULE_SUFFIXES,
+    get_arm_config,
+)
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.param_groups import (
+    build_optimizer_param_groups,
+    classify_lr_bucket,
+    classify_vision_bucket,
+    collect_leaf_visual_module_names,
+    fold_vision_lora_into_base,
+    partition_warm_adapter_state_dict,
+    verify_param_group_lrs,
+)
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.telemetry import (
+    VisionAblationCallback,
+    VramGuardCallback,
+    compute_bucket_grad_norms,
+    compute_bucket_rel_frobenius,
+    snapshot_lora_initial_weights,
+)
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.trainer import (
+    LossAlarmCallback,
+    LossAlarmError,
+    WarmStartWatchCallback,
+    make_differential_lr_trainer_class,
+    resolve_merger_module_names,
+    seed_modules_to_save_identity,
+    verify_creation_gate,
+    verify_grad_flow_gate,
+    verify_shipped_movement_gate,
+)
+from src.finetuning.qwen_hebrew.rocm.novel_v1.benchmark_observer import json_hash
+from src.finetuning.qwen_hebrew.train_session import epochs_for, materialize_order
+
+
+class _MiniViTBlock(nn.Module):
+    """Minimal Qwen3-VL ViT block mirror with exact submodule names."""
+
+    def __init__(self, dim: int = 8) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = nn.ModuleDict({"qkv": nn.Linear(dim, dim), "proj": nn.Linear(dim, dim)})
+        self.norm2 = nn.LayerNorm(dim)
+        self.mlp = nn.ModuleDict({"linear_fc1": nn.Linear(dim, dim), "linear_fc2": nn.Linear(dim, dim)})
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.attn["proj"](self.attn["qkv"](self.norm1(x)))
+        x = x + h
+        return x + self.mlp["linear_fc2"](self.mlp["linear_fc1"](self.norm2(x)))
+
+
+class _MiniMerger(nn.Module):
+    """Minimal Qwen3-VL merger/deepstack module mirror."""
+
+    def __init__(self, dim: int = 8) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.linear_fc1 = nn.Linear(dim, dim)
+        self.linear_fc2 = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear_fc2(torch.relu(self.linear_fc1(self.norm(x))))
+
+
+class _MiniQwen3VL(nn.Module):
+    """Lightweight CPU mirror of Qwen3-VL's visual + merger + deepstack + LM naming tree."""
+
+    def __init__(self, dim: int = 8, num_blocks: int = 3) -> None:
+        super().__init__()
+        self.visual = nn.ModuleDict(
+            {
+                "patch_embed": nn.ModuleDict({"proj": nn.Conv3d(1, dim, kernel_size=1)}),
+                "pos_embed": nn.Embedding(4, dim),
+                "blocks": nn.ModuleList([_MiniViTBlock(dim) for _ in range(num_blocks)]),
+                "merger": _MiniMerger(dim),
+                "deepstack_merger_list": nn.ModuleList([_MiniMerger(dim) for _ in range(3)]),
+            }
+        )
+        self.language_model = nn.ModuleDict(
+            {
+                "q_proj": nn.Linear(dim, dim),
+                "v_proj": nn.Linear(dim, dim),
+            }
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x shape: (batch, 1, 1, 2, 2) -> 4 spatial tokens after conv3d
+        h = self.visual["patch_embed"]["proj"](x).flatten(2).transpose(1, 2)
+        pos_ids = torch.arange(h.shape[1], device=h.device)
+        h = h + self.visual["pos_embed"](pos_ids)
+        ds_sum = torch.zeros_like(h)
+        for i, blk in enumerate(self.visual["blocks"]):
+            h = blk(h)
+            if i < len(self.visual["deepstack_merger_list"]):
+                ds_sum = ds_sum + self.visual["deepstack_merger_list"][i](h)
+        fused = self.visual["merger"](h) + ds_sum
+        out = self.language_model["v_proj"](torch.relu(self.language_model["q_proj"](fused)))
+        return out.pow(2).mean()
+
+
+def _make_warm_v25a_adapter(base: _MiniQwen3VL) -> Dict[str, torch.Tensor]:
+    """Create a nonzero synthetic v2.5a LoRA state dict matching both vision and language layers."""
+    cfg = LoraConfig(
+        r=4,
+        lora_alpha=4,
+        target_modules=r".*(?:visual\.blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.linear_fc[12])|language_model\.(?:q_proj|v_proj))",
+    )
+    peft_m = get_peft_model(base, cfg)
+    with torch.no_grad():
+        for name, param in peft_m.named_parameters():
+            if "lora_A" in name or "lora_B" in name:
+                param.fill_(0.05)
+    return {k: v.detach().clone() for k, v in get_peft_model_state_dict(peft_m).items()}
+
+
+def test_canonical_row_order_sha256_matches_novel_v1() -> None:
+    """Deterministic row order for 2,608 rows / 326 steps must match canonical novel-v1 SHA256."""
+    order = materialize_order(2608, epochs_for(326, 2608, 1, 8), seed=CANONICAL_ORDER_SEED)
+    assert json_hash([int(i) for i in order]) == CANONICAL_ORDER_SHA256
+
+
+def test_arm_configs_and_differential_lr_maps() -> None:
+    """Arm configs must expose distinct repos, W&B names, 25 GB VRAM cap, and expected LRs."""
+    arm0 = get_arm_config("lora")
+    arm1 = get_arm_config("merger_full")
+    arm2 = get_arm_config("full_vision")
+
+    assert arm0.lr_map() == {"lm_lora": 5e-5, "vision_lora": 5e-5}
+    assert arm1.lr_map() == {"lm_lora": 5e-5, "vision_lora": 5e-5, "merger_full": 1e-5}
+    assert arm2.lr_map() == {"lm_lora": 5e-5, "vision_full": 1.5e-5, "merger_full": 7.5e-6}
+    assert len({arm0.ckpt_repo, arm1.ckpt_repo, arm2.ckpt_repo}) == 3
+    assert len({arm0.merged_repo, arm1.merged_repo, arm2.merged_repo}) == 3
+    assert arm1.vram_cap_gb == 25.0
+    assert arm2.vram_cap_gb == 25.0
+
+    with pytest.raises(ValueError):
+        get_arm_config("unknown")  # type: ignore[arg-type]
+
+
+def test_vision_telemetry_bucket_classification() -> None:
+    """Parameter names must map accurately to patch_embed, early/mid/late ViT, deepstack, merger, and LM."""
+    assert classify_vision_bucket("base_model.model.visual.patch_embed.proj.weight") == "patch_embed"
+    assert classify_vision_bucket("base_model.model.visual.pos_embed.weight") == "patch_embed"
+    assert classify_vision_bucket("base_model.model.visual.blocks.0.attn.qkv.weight") == "vit_early"
+    assert classify_vision_bucket("base_model.model.visual.blocks.12.mlp.linear_fc1.weight") == "vit_mid"
+    assert classify_vision_bucket("base_model.model.visual.blocks.26.attn.proj.weight") == "vit_late"
+    assert classify_vision_bucket("base_model.model.visual.deepstack_merger_list.1.linear_fc2.weight") == "deepstack_1"
+    assert classify_vision_bucket("base_model.model.visual.merger.linear_fc1.weight") == "final_merger"
+    assert classify_vision_bucket("base_model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight") == "lm_lora"
+
+
+def test_arm1_merger_full_gates_diff_lr_and_telemetry(tmp_path: Path) -> None:
+    """Arm 1 must isolate full merger at 1e-5 while ViT + LM LoRAs stay at 5e-5 and pass all gates."""
+    torch.manual_seed(0)
+    warm_sd = _make_warm_v25a_adapter(_MiniQwen3VL())
+    base = _MiniQwen3VL()
+    merger_names = resolve_merger_module_names(base)
+    assert len(merger_names) == len(MERGER_MODULE_SUFFIXES) == 8
+
+    arm1 = get_arm_config("merger_full")
+    peft_model = get_peft_model(
+        base,
+        LoraConfig(
+            r=4,
+            lora_alpha=4,
+            target_modules=r".*(?:visual\.blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.linear_fc[12])|language_model\.(?:q_proj|v_proj))",
+            modules_to_save=merger_names,
+        ),
+    )
+    load_sd = dict(warm_sd)
+    seeded = seed_modules_to_save_identity(peft_model, load_sd)
+    assert seeded == 16  # 8 merger linears x (weight + bias)
+    set_peft_model_state_dict(peft_model, load_sd)
+
+    # 3 blocks x 4 linears = 12 vision LoRA pairs in the mini model.
+    counts = verify_creation_gate(peft_model, arm1, expected_vision_lora_pairs=12, expected_merger_modules=8)
+    assert counts["vision_lora"] == 12
+    assert counts["merger_full"] == 8
+    assert counts["vision_full"] == 0
+
+    groups = build_optimizer_param_groups(peft_model.named_parameters(), arm1)
+    assert groups[0]["lr_bucket"] == "lm_lora"
+    lrs_by_bucket = {g["lr_bucket"]: g["lr"] for g in groups}
+    assert lrs_by_bucket == {"lm_lora": 5e-5, "vision_lora": 5e-5, "merger_full": 1e-5}
+
+    optimizer = torch.optim.AdamW(groups)
+    scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=10, num_training_steps=326)
+
+    # Verify differential cosine schedule across 15 optimizer updates.
+    init_snap = snapshot_lora_initial_weights(peft_model.named_parameters())
+    x = torch.randn(2, 1, 1, 2, 2)
+    loss = peft_model(x)
+    loss.backward()
+    grad_summary = verify_grad_flow_gate(
+        peft_model, arm1, expected_vision_lora_pairs=12, expected_merger_modules=8
+    )
+    assert grad_summary["merger_full_min"] > 0.0
+    grad_norms = compute_bucket_grad_norms(peft_model.named_parameters())
+    assert "final_merger" in grad_norms and "deepstack_0" in grad_norms and "lm_lora" in grad_norms
+
+    optimizer.step()
+    scheduler.step()
+    optimizer.zero_grad()
+
+    assert verify_param_group_lrs(
+        optimizer, global_step=1, max_steps=326, warmup_steps=10, config=arm1
+    ) == []
+
+    # Advance through warmup peak (step 10) and cosine decay (step 50), plus optimizer/scheduler state reload.
+    for step in range(2, 51):
+        if step == 2:
+            peft_model(x).backward()
+        optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad()
+        if step in (10, 50):
+            assert verify_param_group_lrs(
+                optimizer, global_step=step, max_steps=326, warmup_steps=10, config=arm1
+            ) == []
+    opt_sd = optimizer.state_dict()
+    sched_sd = scheduler.state_dict()
+    reloaded_opt = torch.optim.AdamW(build_optimizer_param_groups(peft_model.named_parameters(), arm1))
+    reloaded_sched = get_cosine_schedule_with_warmup(reloaded_opt, num_warmup_steps=10, num_training_steps=326)
+    reloaded_opt.load_state_dict(opt_sd)
+    reloaded_sched.load_state_dict(sched_sd)
+    assert verify_param_group_lrs(
+        reloaded_opt, global_step=50, max_steps=326, warmup_steps=10, config=arm1
+    ) == []
+
+    # After one update, merger and vision weights must show positive Frobenius movement.
+    frob = compute_bucket_rel_frobenius(peft_model, init_snap)
+    assert frob["final_merger"] > 0.0
+    assert frob["deepstack_0"] > 0.0
+    assert frob["lm_lora"] > 0.0
+
+    shipped = verify_shipped_movement_gate(
+        peft_model, arm1, expected_vision_lora_pairs=12, expected_merger_modules=8
+    )
+    assert shipped["merger_full_moved"] == 8
+
+    # Verify VisionAblationCallback logs JSONL and forwards to W&B hook cleanly.
+    logged: List[Tuple[int, Dict[str, float]]] = []
+    cb = VisionAblationCallback(
+        tmp_path / "ablation.jsonl",
+        frob_every_steps=1,
+        wandb_log_fn=lambda payload, step: logged.append((step, payload)),
+    )
+    cb.on_train_begin(None, None, None, model=peft_model)
+    peft_model(x).backward()
+    cb.on_pre_optimizer_step(None, None, None, model=peft_model)
+    optimizer.step()
+    cb.on_step_end(
+        SimpleNamespace(logging_steps=1, max_steps=10),
+        SimpleNamespace(global_step=1),
+        SimpleNamespace(),
+        model=peft_model,
+        optimizer=optimizer,
+    )
+    assert len(logged) == 1
+    step_logged, payload = logged[0]
+    assert step_logged == 1
+    assert "vision_ablation/lr/merger_full" in payload
+    assert "vision_ablation/grad_norm/final_merger" in payload
+    assert "vision_ablation/rel_frob/final_merger" in payload
+    assert (tmp_path / "ablation.jsonl").exists()
+
+
+def test_arm2_full_vision_fold_exact_identity_and_differential_lrs() -> None:
+    """Arm 2 must fold v2.5a vision LoRA cleanly, start at exact identity, and train all visual leaves."""
+    torch.manual_seed(1)
+    base_for_warm = _MiniQwen3VL()
+    base_state_copy = {k: v.detach().clone() for k, v in base_for_warm.state_dict().items()}
+    warm_sd = _make_warm_v25a_adapter(base_for_warm)
+
+    # Fresh copy of identical base weights: check output of LoRA-warm-started model vs folded Arm 2 model.
+    ref_base = _MiniQwen3VL()
+    ref_base.load_state_dict(base_state_copy)
+    ref_peft = get_peft_model(
+        ref_base,
+        LoraConfig(
+            r=4,
+            lora_alpha=4,
+            target_modules=r".*(?:visual\.blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.linear_fc[12])|language_model\.(?:q_proj|v_proj))",
+        ),
+    )
+    set_peft_model_state_dict(ref_peft, dict(warm_sd))
+
+    arm2_base = _MiniQwen3VL()
+    arm2_base.load_state_dict(base_state_copy)
+    vis_lora_sd, lang_lora_sd = partition_warm_adapter_state_dict(warm_sd)
+    folded = fold_vision_lora_into_base(
+        arm2_base, vis_lora_sd, lora_r=4, lora_alpha=4, expected_pairs=12
+    )
+    assert len(folded) == 12
+    assert all(delta > 0.0 for delta in folded.values())
+
+    leaf_visual = collect_leaf_visual_module_names(arm2_base)
+    assert "visual.patch_embed.proj" in leaf_visual
+    assert "visual.pos_embed" in leaf_visual
+    assert "visual.merger.linear_fc1" in leaf_visual
+    assert "visual.deepstack_merger_list.2.linear_fc2" in leaf_visual
+
+    arm2 = get_arm_config("full_vision")
+    arm2_peft = get_peft_model(
+        arm2_base,
+        LoraConfig(
+            r=4,
+            lora_alpha=4,
+            target_modules=r".*language_model\.(?:q_proj|v_proj)",
+            modules_to_save=leaf_visual,
+        ),
+    )
+    load_sd = dict(lang_lora_sd)
+    seed_modules_to_save_identity(arm2_peft, load_sd)
+    set_peft_model_state_dict(arm2_peft, load_sd)
+
+    # Step-0 forward loss must match the warm-started LoRA reference to float precision!
+    x = torch.randn(2, 1, 1, 2, 2)
+    with torch.no_grad():
+        loss_ref = ref_peft(x)
+        loss_arm2 = arm2_peft(x)
+    assert torch.allclose(loss_ref, loss_arm2, atol=1e-5), (
+        f"Arm 2 step-0 loss {loss_arm2.item():.6f} != v2.5a reference {loss_ref.item():.6f}"
+    )
+
+    # Creation, optimizer-group, grad-flow, and post-step movement gates.
+    # Mini model has 3 blocks x 6 leaf modules + patch_embed + pos_embed = 20 non-merger visual leaves,
+    # and 4 mergers x 3 leaf modules = 12 merger leaves.
+    counts = verify_creation_gate(
+        arm2_peft, arm2, expected_vision_lora_pairs=0, expected_merger_modules=8, min_full_vision_modules=20
+    )
+    assert counts["vision_lora"] == 0
+    assert counts["vision_full"] == 20
+    assert counts["patch_embed_full"] == 2
+
+    groups = build_optimizer_param_groups(arm2_peft.named_parameters(), arm2)
+    assert groups[0]["lr_bucket"] == "lm_lora"
+    lrs_by_bucket = {g["lr_bucket"]: g["lr"] for g in groups}
+    assert lrs_by_bucket == {"lm_lora": 5e-5, "vision_full": 1.5e-5, "merger_full": 7.5e-6}
+
+    # Verify weight_decay=0.0 on biases, norms, and pos_embed.
+    for grp in groups:
+        if grp["group_name"].endswith("_no_decay"):
+            assert grp["weight_decay"] == 0.0
+        else:
+            assert grp["weight_decay"] == arm2.weight_decay
+
+    optimizer = torch.optim.AdamW(groups)
+    arm2_peft(x).backward()
+    grad_summary = verify_grad_flow_gate(
+        arm2_peft, arm2, expected_vision_lora_pairs=0, expected_merger_modules=8, min_full_vision_modules=20
+    )
+    assert grad_summary["patch_embed_min"] > 0.0
+    assert grad_summary["vision_full_min"] > 0.0
+    assert grad_summary["merger_full_min"] > 0.0
+
+    optimizer.step()
+    optimizer.zero_grad()
+    shipped = verify_shipped_movement_gate(
+        arm2_peft, arm2, expected_vision_lora_pairs=0, expected_merger_modules=8, min_full_vision_modules=20
+    )
+    assert shipped["vision_full_moved"] >= 20
+    assert shipped["merger_full_moved"] >= 8
+
+
+def test_differential_lr_trainer_factory_creates_expected_groups(tmp_path: Path) -> None:
+    """DifferentialLRTrainer.create_optimizer must attach distinct LRs under Hugging Face Trainer."""
+    arm1 = get_arm_config("merger_full")
+    base = _MiniQwen3VL()
+    peft_model = get_peft_model(
+        base,
+        LoraConfig(
+            r=4,
+            lora_alpha=4,
+            target_modules=r".*(?:visual\.blocks\.\d+\.attn\.qkv|language_model\.q_proj)",
+            modules_to_save=list(MERGER_MODULE_SUFFIXES),
+        ),
+    )
+    DiffTrainer = make_differential_lr_trainer_class(Trainer)
+    args = TrainingArguments(
+        output_dir=str(tmp_path / "out"),
+        learning_rate=arm1.lm_lora_lr,
+        max_steps=10,
+        per_device_train_batch_size=1,
+        use_cpu=True,
+        report_to=[],
+    )
+    trainer = DiffTrainer(model=peft_model, args=args, arm_config=arm1)
+    opt = trainer.create_optimizer()
+    lrs = {g["lr_bucket"]: g["lr"] for g in opt.param_groups}
+    assert lrs == {"lm_lora": 5e-5, "vision_lora": 5e-5, "merger_full": 1e-5}
+
+
+def test_vram_guard_triggers_clean_stop_on_cap_breach() -> None:
+    """VramGuardCallback must flush cache and set should_save/should_training_stop past 25 GB."""
+    flushes: List[int] = []
+    mem_state = {"alloc": 26_000_000_000, "reserved": 27_000_000_000}
+
+    fake_cuda = SimpleNamespace(
+        is_available=lambda: True,
+        memory_allocated=lambda: mem_state["alloc"],
+        memory_reserved=lambda: mem_state["reserved"],
+        empty_cache=lambda: flushes.append(1),
+    )
+    fake_torch = SimpleNamespace(cuda=fake_cuda)
+
+    guard = VramGuardCallback(vram_cap_gb=25.0, hard_stop=True, torch_module=fake_torch)
+    control = SimpleNamespace(should_save=False, should_training_stop=False)
+    guard.on_step_end(None, SimpleNamespace(global_step=42), control)
+
+    assert len(flushes) == 1
+    assert guard.breached is True
+    assert guard.breach_step == 42
+    assert control.should_save is True
+    assert control.should_training_stop is True
+
+
+def test_loss_alarm_and_warm_start_watch() -> None:
+    """LossAlarmCallback must raise LossAlarmError on NaN or excessive loss."""
+    cb = LossAlarmCallback(threshold=2.5, rule_description="test", run_label="test")
+    cb.on_log(None, SimpleNamespace(global_step=10), SimpleNamespace(), logs={"loss": 1.2})
+    with pytest.raises(LossAlarmError):
+        cb.on_log(None, SimpleNamespace(global_step=20), SimpleNamespace(), logs={"loss": float("nan")})
+
+    watch = WarmStartWatchCallback(step0_loss=1.25, run_label="test")
+    watch.on_evaluate(None, SimpleNamespace(global_step=100), SimpleNamespace(), metrics={"eval_loss": 1.30})
+    assert watch.consecutive_above == 1 and not watch.alerted
+    watch.on_evaluate(None, SimpleNamespace(global_step=200), SimpleNamespace(), metrics={"eval_loss": 1.31})
+    assert watch.consecutive_above == 2 and watch.alerted
+
+
+def test_classify_lr_bucket_rejects_misconfigured_trainable_params() -> None:
+    """classify_lr_bucket must fail loudly if frozen components accidentally become trainable."""
+    with pytest.raises(ValueError):
+        classify_lr_bucket("base_model.model.visual.merger.linear_fc1.weight", "lora")
+    with pytest.raises(ValueError):
+        classify_lr_bucket("base_model.model.visual.blocks.0.attn.qkv.lora_A.weight", "full_vision")
+    with pytest.raises(ValueError):
+        classify_lr_bucket("base_model.model.visual.patch_embed.proj.weight", "merger_full")
+    with pytest.raises(ValueError):
+        classify_lr_bucket("base_model.model.language_model.layers.0.weight", "full_vision")
