@@ -1,0 +1,211 @@
+"""Immutable workload pins and arm configurations for the ROCm vision ablation."""
+
+from dataclasses import dataclass
+from typing import Dict, Literal, Optional, Tuple
+
+VisionMode = Literal["lora", "merger_full", "full_vision"]
+
+# ── Immutable canonical novel-v1 pins (identical across all ablation arms) ────
+CANONICAL_BASE_MODEL: str = "unsloth/qwen3-vl-8b-instruct-unsloth-bnb-4bit"
+CANONICAL_BASE_REVISION: str = "b5b904c3fcdc7541adf2a2bb219b0ed95288c794"
+CANONICAL_PROCESSOR_REPO: str = "unsloth/Qwen3-VL-8B-Instruct"
+
+CANONICAL_DATASET_REPO: str = "isaacmg/genizah_novel_v1"
+CANONICAL_DATASET_REVISION: str = "18fa0f8bb7eab4cea899a262de3647fe245ec4a7"
+CANONICAL_TRAIN_PARQUET_SHA256: str = (
+    "fe73dcbdfdb5e38a779b41bfb3e1c0bc7d513ad4e01046029840088e4573e9cf"
+)
+CANONICAL_VAL_PARQUET_SHA256: str = (
+    "56b766a2205dfc04fb3051c0b541f74fbe9a15470f2ee609b37098f1defac0f6"
+)
+CANONICAL_ORDER_SHA256: str = (
+    "cfb9a51ca43aea4b1f1eb3be5bfa8da0e303a96323164b7d8f06bacb06caead8"
+)
+
+CANONICAL_WARM_REPO: str = "isaacmg/qwen3-vl-8b-hebrew-v25a-ckpt"
+CANONICAL_WARM_REVISION: str = "0a0e7e760f32ca19ea082a9266bfe54984d8c72d"
+CANONICAL_WARM_STEP: int = 1200
+
+CANONICAL_MAX_SEQ: int = 12288
+CANONICAL_MIN_PIX: int = 6_500_000
+CANONICAL_MAX_PIX: int = 7_000_000
+CANONICAL_MAX_STEPS: int = 326
+CANONICAL_BATCH_SIZE: int = 1
+CANONICAL_GRAD_ACCUM: int = 8
+CANONICAL_ORDER_SEED: int = 3407
+CANONICAL_WARMUP_RATIO: float = 0.03
+CANONICAL_WEIGHT_DECAY: float = 0.01
+CANONICAL_LORA_R: int = 16
+CANONICAL_LORA_ALPHA: int = 16
+CANONICAL_MILESTONES: Tuple[int, ...] = (100, 200, 250, 326)
+
+WANDB_PROJECT: str = "qwen-hebrew-finetune"
+
+# Exact merger linear module suffixes in Qwen3-VL-8B (8 linear layers, 160.5M params).
+MERGER_MODULE_SUFFIXES: Tuple[str, ...] = (
+    "visual.merger.linear_fc1",
+    "visual.merger.linear_fc2",
+    "visual.deepstack_merger_list.0.linear_fc1",
+    "visual.deepstack_merger_list.0.linear_fc2",
+    "visual.deepstack_merger_list.1.linear_fc1",
+    "visual.deepstack_merger_list.1.linear_fc2",
+    "visual.deepstack_merger_list.2.linear_fc1",
+    "visual.deepstack_merger_list.2.linear_fc2",
+)
+
+
+@dataclass(frozen=True)
+class AblationArmConfig:
+    """Configuration for a single controlled vision/merger ablation arm.
+
+    :param arm_id: Short identifier (e.g. ``arm1_merger_full``).
+    :type arm_id: str
+    :param vision_mode: Vision tuning mode (``lora``, ``merger_full``, or ``full_vision``).
+    :type vision_mode: VisionMode
+    :param lm_lora_lr: Peak learning rate for language-model LoRA weights (also group 0 / trainer base LR).
+    :type lm_lora_lr: float
+    :param vision_lora_lr: Peak learning rate for vision-tower LoRA weights, or ``None`` when vision is full-weight.
+    :type vision_lora_lr: Optional[float]
+    :param vision_full_lr: Peak learning rate for full-weight vision encoder (``patch_embed``, ``pos_embed``, ViT blocks, norms), or ``None``.
+    :type vision_full_lr: Optional[float]
+    :param merger_lr: Peak learning rate for full-weight ``visual.merger`` and ``visual.deepstack_merger_list``, or ``None`` when frozen.
+    :type merger_lr: Optional[float]
+    :param weight_decay: Weight decay applied to non-bias, non-norm parameters.
+    :type weight_decay: float
+    :param lora_r: LoRA rank for adapted linear layers.
+    :type lora_r: int
+    :param lora_alpha: LoRA scaling alpha.
+    :type lora_alpha: int
+    :param ckpt_repo: Private Hugging Face checkpoint repository for this arm.
+    :type ckpt_repo: str
+    :param merged_repo: Private Hugging Face merged-model repository for this arm.
+    :type merged_repo: str
+    :param output_dir: Local trainer output directory name.
+    :type output_dir: str
+    :param wandb_run_name: Weights & Biases run name.
+    :type wandb_run_name: str
+    :param wandb_tags: Tags attached to the Weights & Biases run.
+    :type wandb_tags: Tuple[str, ...]
+    :param vram_cap_gb: Soft/hard VRAM safety cap in GB (default 25.0 GB for display-attached 32 GB R9700).
+    :type vram_cap_gb: float
+    :param frob_every_steps: Step cadence for logging relative Frobenius weight movement.
+    :type frob_every_steps: int
+    """
+
+    arm_id: str
+    vision_mode: VisionMode
+    lm_lora_lr: float
+    vision_lora_lr: Optional[float]
+    vision_full_lr: Optional[float]
+    merger_lr: Optional[float]
+    weight_decay: float
+    lora_r: int
+    lora_alpha: int
+    ckpt_repo: str
+    merged_repo: str
+    output_dir: str
+    wandb_run_name: str
+    wandb_tags: Tuple[str, ...]
+    vram_cap_gb: float = 25.0
+    frob_every_steps: int = 25
+
+    def lr_map(self) -> Dict[str, float]:
+        """Return active LR bucket names mapped to their peak learning rates.
+
+        :return: Mapping from bucket name to peak learning rate.
+        :rtype: Dict[str, float]
+        """
+        mapping: Dict[str, float] = {"lm_lora": self.lm_lora_lr}
+        if self.vision_lora_lr is not None:
+            mapping["vision_lora"] = self.vision_lora_lr
+        if self.vision_full_lr is not None:
+            mapping["vision_full"] = self.vision_full_lr
+        if self.merger_lr is not None:
+            mapping["merger_full"] = self.merger_lr
+        return mapping
+
+
+def get_arm_config(
+    vision_mode: VisionMode,
+    *,
+    vram_cap_gb: float = 25.0,
+    frob_every_steps: int = 25,
+) -> AblationArmConfig:
+    """Build the canonical :class:`AblationArmConfig` for the requested vision mode.
+
+    :param vision_mode: One of ``lora``, ``merger_full``, or ``full_vision``.
+    :type vision_mode: VisionMode
+    :param vram_cap_gb: VRAM safety ceiling in gigabytes for the monitor-attached GPU.
+    :type vram_cap_gb: float
+    :param frob_every_steps: Step cadence for relative Frobenius movement telemetry.
+    :type frob_every_steps: int
+    :return: Frozen arm configuration.
+    :rtype: AblationArmConfig
+    :raises ValueError: If ``vision_mode`` is unknown or ``vram_cap_gb`` is non-positive.
+    """
+    if vram_cap_gb <= 0:
+        raise ValueError(f"vram_cap_gb must be positive, got {vram_cap_gb}")
+    if frob_every_steps <= 0:
+        raise ValueError(f"frob_every_steps must be positive, got {frob_every_steps}")
+
+    if vision_mode == "lora":
+        return AblationArmConfig(
+            arm_id="arm0_lora_control",
+            vision_mode="lora",
+            lm_lora_lr=5e-5,
+            vision_lora_lr=5e-5,
+            vision_full_lr=None,
+            merger_lr=None,
+            weight_decay=CANONICAL_WEIGHT_DECAY,
+            lora_r=CANONICAL_LORA_R,
+            lora_alpha=CANONICAL_LORA_ALPHA,
+            ckpt_repo="isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm0-control-rocm-ckpt",
+            merged_repo="isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm0-control-rocm",
+            output_dir="outputs_novel_v1_arm0_control_rocm",
+            wandb_run_name="genizah_novel_v1_rocm_arm0_control",
+            wandb_tags=("rocm", "r9700", "vision-ablation", "arm0-control", "novel-v1-data"),
+            vram_cap_gb=vram_cap_gb,
+            frob_every_steps=frob_every_steps,
+        )
+
+    if vision_mode == "merger_full":
+        return AblationArmConfig(
+            arm_id="arm1_merger_full",
+            vision_mode="merger_full",
+            lm_lora_lr=5e-5,
+            vision_lora_lr=5e-5,
+            vision_full_lr=None,
+            merger_lr=1e-5,
+            weight_decay=CANONICAL_WEIGHT_DECAY,
+            lora_r=CANONICAL_LORA_R,
+            lora_alpha=CANONICAL_LORA_ALPHA,
+            ckpt_repo="isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm1-merger-rocm-ckpt",
+            merged_repo="isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm1-merger-rocm",
+            output_dir="outputs_novel_v1_arm1_merger_rocm",
+            wandb_run_name="genizah_novel_v1_rocm_arm1_merger_full",
+            wandb_tags=("rocm", "r9700", "vision-ablation", "arm1-merger-full", "diff-lr", "novel-v1-data"),
+            vram_cap_gb=vram_cap_gb,
+            frob_every_steps=frob_every_steps,
+        )
+
+    if vision_mode == "full_vision":
+        return AblationArmConfig(
+            arm_id="arm2_full_vision",
+            vision_mode="full_vision",
+            lm_lora_lr=5e-5,
+            vision_lora_lr=None,
+            vision_full_lr=1.5e-5,
+            merger_lr=7.5e-6,
+            weight_decay=CANONICAL_WEIGHT_DECAY,
+            lora_r=CANONICAL_LORA_R,
+            lora_alpha=CANONICAL_LORA_ALPHA,
+            ckpt_repo="isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm2-fullvis-rocm-ckpt",
+            merged_repo="isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm2-fullvis-rocm",
+            output_dir="outputs_novel_v1_arm2_fullvis_rocm",
+            wandb_run_name="genizah_novel_v1_rocm_arm2_full_vision",
+            wandb_tags=("rocm", "r9700", "vision-ablation", "arm2-full-vision", "diff-lr", "novel-v1-data"),
+            vram_cap_gb=vram_cap_gb,
+            frob_every_steps=frob_every_steps,
+        )
+
+    raise ValueError(f"Unsupported vision_mode: {vision_mode!r}")
