@@ -26,8 +26,18 @@ from src.finetuning.qwen_hebrew.rocm.vision_ablation.config import (
     CANONICAL_WARM_STEP,
     MERGER_MODULE_SUFFIXES,
     AblationArmConfig,
+    DatasetProfile,
     VisionMode,
     get_arm_config,
+    get_full_union_arm_config,
+)
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.union_dataset import (
+    CANONICAL_UNION_SOURCES,
+    TRANSCRIPTION_TASK_PRIORITY,
+    DatasetSourceSpec,
+    UnionImagesOnceDataset,
+    deduplicate_union_rows,
+    prepare_full_union_dataset,
 )
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.param_groups import (
     build_optimizer_param_groups,

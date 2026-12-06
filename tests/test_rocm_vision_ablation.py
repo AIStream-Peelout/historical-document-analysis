@@ -16,6 +16,13 @@ from src.finetuning.qwen_hebrew.rocm.vision_ablation.config import (
     CANONICAL_ORDER_SHA256,
     MERGER_MODULE_SUFFIXES,
     get_arm_config,
+    get_full_union_arm_config,
+)
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.run_ablation import parse_args
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.union_dataset import (
+    DatasetSourceSpec,
+    UnionImagesOnceDataset,
+    deduplicate_union_rows,
 )
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.param_groups import (
     build_optimizer_param_groups,
@@ -454,3 +461,98 @@ def test_classify_lr_bucket_rejects_misconfigured_trainable_params() -> None:
         classify_lr_bucket("base_model.model.visual.patch_embed.proj.weight", "merger_full")
     with pytest.raises(ValueError):
         classify_lr_bucket("base_model.model.language_model.layers.0.weight", "full_vision")
+
+
+def test_full_union_arm3_config_and_cli_parsing() -> None:
+    """Arm 3 config must preserve Arm-2 architecture with 1,222 steps, 5% warmup, and 29 GB cap."""
+    arm3 = get_full_union_arm_config()
+    assert arm3.arm_id == "arm3_full_vision_union"
+    assert arm3.vision_mode == "full_vision"
+    assert arm3.dataset_profile == "full_union"
+    assert arm3.max_steps == 1222
+    assert arm3.warmup_ratio == 0.05
+    assert arm3.lr_map() == {"lm_lora": 5e-5, "vision_full": 1.0e-5, "merger_full": 7.5e-6}
+    assert arm3.vram_cap_gb == 29.0
+    assert arm3.milestones == (400, 800, 1222)
+
+    parsed = parse_args(["--vision-mode", "full_vision", "--dataset-profile", "full_union", "--smoke-only"])
+    assert parsed.vision_mode == "full_vision"
+    assert parsed.dataset_profile == "full_union"
+    assert parsed.smoke_only is True
+    assert parsed.vram_cap_gb is None
+
+
+def test_deduplicate_union_rows_priority_leakage_and_lazy_dataset(tmp_path: Path) -> None:
+    """Union deduplication must exclude layout_qa, prefer fuller/newer rows, assert zero val overlap, and decode JPEGs."""
+    from PIL import Image
+
+    s_new = DatasetSourceSpec(tag="novel_v1", repo_id="r/n1", revision="a" * 40, priority=0)
+    s_mid = DatasetSourceSpec(tag="v25a", repo_id="r/v25a", revision="b" * 40, priority=1)
+    s_old = DatasetSourceSpec(tag="v24a", repo_id="r/v24a", revision="c" * 40, priority=2)
+
+    def _row(sha: str, source: str, task: str, answer: str) -> Dict[str, object]:
+        return {
+            "image_sha1": sha,
+            "question": "Transcribe",
+            "answer": answer,
+            "task": task,
+            "section": "page",
+            "stem": sha,
+            "label_source": source,
+            "target_chars": len(answer),
+            "target_tokens": len(answer),
+            "image_width": 16,
+            "image_height": 16,
+            "source": source,
+        }
+
+    records, stats = deduplicate_union_rows(
+        [
+            (s_old, [_row("sha_shared", "arabic_editions", "fragment_transcribe", "old text"),
+                     _row("sha_ktiv", "ktiv_transcription", "layout_qa", "2 columns"),
+                     _row("sha_ktiv", "ktiv_transcription", "region_transcribe", "ktiv region"),
+                     _row("sha_only_qa", "ktiv_transcription", "layout_qa", "1 column"),
+                     _row("sha_empty", "pgp_edition_pages", "fragment_transcribe", "   ")]),
+            (s_mid, [_row("sha_shared", "arabic_genizah", "fragment_transcribe", "new v25a text"),
+                     _row("sha_ktiv", "ktiv_transcription", "fragment_transcribe", "full ktiv page")]),
+            (s_new, [_row("sha_n1", "pgp_edition", "fragment_transcribe", "novel page")]),
+        ],
+        forbidden_shas={"sha_val_only"},
+    )
+
+    assert stats["unique_rows"] == 3
+    assert stats["dropped_non_transcription"] == 2
+    assert stats["dropped_empty_answer"] == 1
+    by_sha = {r["image_sha1"]: (tag, r) for tag, r in records}
+    # Newer v25a wins tie on fragment_transcribe over v24a; fragment_transcribe beats region_transcribe/layout_qa.
+    assert by_sha["sha_shared"][0] == "v25a"
+    assert by_sha["sha_shared"][1]["answer"] == "new v25a text"
+    assert by_sha["sha_ktiv"][0] == "v25a"
+    assert by_sha["sha_ktiv"][1]["task"] == "fragment_transcribe"
+    assert "sha_only_qa" not in by_sha
+    assert "sha_empty" not in by_sha
+
+    # Leakage assertion must fire if any train sha appears in forbidden_shas.
+    with pytest.raises(AssertionError, match="leakage"):
+        deduplicate_union_rows(
+            [(s_new, [_row("sha_leaked", "pgp_edition", "fragment_transcribe", "ok")])],
+            forbidden_shas={"sha_leaked"},
+        )
+
+    # Verify UnionImagesOnceDataset decodes real JPEGs lazily per origin directory.
+    dirs = {}
+    for tag in ("novel_v1", "v25a", "v24a"):
+        d = tmp_path / tag
+        d.mkdir()
+        dirs[tag] = d
+    for tag, row in records:
+        img = Image.new("RGB", (16, 16), color=(120, 90, 60))
+        img.save(dirs[tag] / f"{row['image_sha1']}.jpg", format="JPEG")
+
+    ds = UnionImagesOnceDataset(records, dirs, check_files=True)
+    assert len(ds) == 3
+    assert set(ds.column("image_sha1")) == {"sha_shared", "sha_ktiv", "sha_n1"}
+    item0 = ds[0]
+    assert item0["image"].size == (16, 16)
+    assert item0["answer"] in {"new v25a text", "full ktiv page", "novel page"}
+

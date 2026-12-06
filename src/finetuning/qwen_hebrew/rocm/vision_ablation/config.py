@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Dict, Literal, Optional, Tuple
 
 VisionMode = Literal["lora", "merger_full", "full_vision"]
+DatasetProfile = Literal["novel_v1", "full_union"]
 
 # ── Immutable canonical novel-v1 pins (identical across all ablation arms) ────
 CANONICAL_BASE_MODEL: str = "unsloth/qwen3-vl-8b-instruct-unsloth-bnb-4bit"
@@ -108,6 +109,12 @@ class AblationArmConfig:
     wandb_tags: Tuple[str, ...]
     vram_cap_gb: float = 25.0
     frob_every_steps: int = 25
+    dataset_profile: DatasetProfile = "novel_v1"
+    max_steps: int = CANONICAL_MAX_STEPS
+    warmup_ratio: float = CANONICAL_WARMUP_RATIO
+    save_steps: int = 50
+    eval_steps: int = 100
+    milestones: Tuple[int, ...] = CANONICAL_MILESTONES
 
     def lr_map(self) -> Dict[str, float]:
         """Return active LR bucket names mapped to their peak learning rates.
@@ -209,3 +216,63 @@ def get_arm_config(
         )
 
     raise ValueError(f"Unsupported vision_mode: {vision_mode!r}")
+
+
+def get_full_union_arm_config(
+    *,
+    vram_cap_gb: float = 29.0,
+    frob_every_steps: int = 25,
+) -> AblationArmConfig:
+    """Build Arm 3 (``full_vision`` on the 9,776-row deduplicated multi-domain union).
+
+    Keeps the exact Arm-2 architecture (``v2.5a`` vision LoRA folded into bf16 + full 576M
+    vision/merger stack + warm-started ``r=16`` LM LoRA) while applying the two schedule
+    fixes learned from Arm 2's telemetry: 5% warmup (~62 steps) and a gentler ``1.0e-5``
+    ViT peak LR over 1,222 exact single-pass steps (zero page repeats, full KTIV & Arabic
+    coverage).
+
+    :param vram_cap_gb: VRAM safety ceiling in GB (default ``29.0`` for headless 32 GB R9700).
+    :type vram_cap_gb: float
+    :param frob_every_steps: Step cadence for relative Frobenius movement telemetry.
+    :type frob_every_steps: int
+    :return: Frozen Arm 3 configuration.
+    :rtype: AblationArmConfig
+    :raises ValueError: If ``vram_cap_gb`` or ``frob_every_steps`` is non-positive.
+    """
+    if vram_cap_gb <= 0:
+        raise ValueError(f"vram_cap_gb must be positive, got {vram_cap_gb}")
+    if frob_every_steps <= 0:
+        raise ValueError(f"frob_every_steps must be positive, got {frob_every_steps}")
+
+    return AblationArmConfig(
+        arm_id="arm3_full_vision_union",
+        vision_mode="full_vision",
+        lm_lora_lr=5e-5,
+        vision_lora_lr=None,
+        vision_full_lr=1.0e-5,
+        merger_lr=7.5e-6,
+        weight_decay=CANONICAL_WEIGHT_DECAY,
+        lora_r=CANONICAL_LORA_R,
+        lora_alpha=CANONICAL_LORA_ALPHA,
+        ckpt_repo="isaacmg/qwen3-vl-8b-hebrew-full-union-arm3-fullvis-rocm-ckpt",
+        merged_repo="isaacmg/qwen3-vl-8b-hebrew-full-union-arm3-fullvis-rocm",
+        output_dir="outputs_full_union_arm3_fullvis_rocm",
+        wandb_run_name="genizah_full_union_rocm_arm3_full_vision",
+        wandb_tags=(
+            "rocm",
+            "r9700",
+            "headless",
+            "vision-ablation",
+            "arm3-full-vision-union",
+            "diff-lr",
+            "full-union-9776",
+        ),
+        vram_cap_gb=vram_cap_gb,
+        frob_every_steps=frob_every_steps,
+        dataset_profile="full_union",
+        max_steps=1222,
+        warmup_ratio=0.05,
+        save_steps=100,
+        eval_steps=100,
+        milestones=(400, 800, 1222),
+    )

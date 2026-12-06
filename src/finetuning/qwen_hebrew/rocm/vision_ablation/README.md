@@ -15,6 +15,28 @@ Every arm uses the **exact immutable `novel-v1` workload** so results compare di
 | Baseline (done) | `lora` | LoRA `r=16` (`5e-5`) | Frozen | LoRA `r=16` (`5e-5`) | 16.3 GB | `isaacmg/qwen3-vl-8b-hebrew-novel-v1` |
 | **Arm 1** | `merger_full` | LoRA `r=16` (`5e-5`) | **Full bf16 (`1e-5`)** | LoRA `r=16` (`5e-5`) | ~17.0 GB | `isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm1-merger-rocm` |
 | **Arm 2** | `full_vision` | **`v2.5a` folded + Full bf16 (`1.5e-5`)** | **Full bf16 (`7.5e-6`)** | LoRA `r=16` (`5e-5`) | ~19.8 GB | `isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm2-fullvis-rocm` |
+| **Arm 3 (`full_union`)** | `full_vision` + `--dataset-profile full_union` | **`v2.5a` folded + Full bf16 (`1.0e-5`)** | **Full bf16 (`7.5e-6`)** | LoRA `r=16` (`5e-5`) | ~19.8 GB | `isaacmg/qwen3-vl-8b-hebrew-full-union-arm3-fullvis-rocm` |
+
+## Arm 3: Full-Union Full-Vision Run (`--dataset-profile full_union`)
+
+Follow-up to Arm 2 (which proved `+0.0160` trained-page absorption on `novel-v1` but overfitted 1,184 repeated pages and forgot Religious-140 / Arabic without replay). Arm 3 keeps the **exact Arm-2 architecture** and trains for **1 exact single pass** over the deterministic deduplicated union of `v24a`, `v25a`, and `novel_v1` `train.parquet` splits:
+
+- **9,776 unique pure-transcription rows = 1,222 exact steps** at batch `1 × 8` (zero page repeats, `layout_qa` excluded, **0 validation overlap** across all three repos):
+  - Documentary Genizah (`pgp_edition_pages` + `novel_v1`): **3,406** (34.8%)
+  - KTIV Literary (`ktiv_transcription` full pages + section/region/line crops): **3,424** (35.0%)
+  - Arabic Genizah (`arabic_genizah` + `arabic_editions`): **915** (9.4%)
+  - External Arabic (`muharaf`, `baybars`, `agapet`, `iskandar`): **2,031** (20.8%)
+- **Schedule fixes from Arm 2's telemetry:** `5%` warmup (62 steps vs. 10 in Arm 2) and gentler `1.0e-5` ViT LR (`7.5e-6` mergers, `5e-5` LM LoRA), saving & evaluating every 100 steps (Hub checkpoints pushed continuously, ready for mid-run evaluation at steps 400 / 800 / 1222).
+
+```bash
+# Check which GPU index is headless first:
+rocm-smi --showmemuse
+
+# Launch Arm 3 on the headless 32 GB R9700 (runs 2-step smoke gate first):
+HIP_VISIBLE_DEVICES=1 \
+PYTHON_BIN=/path/to/rocm-venv/bin/python \
+  src/finetuning/qwen_hebrew/rocm/vision_ablation/run_arm3_full_union.sh
+```
 
 ## W&B Telemetry (`qwen-hebrew-finetune`)
 

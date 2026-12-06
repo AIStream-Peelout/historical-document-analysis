@@ -66,8 +66,13 @@ from src.finetuning.qwen_hebrew.rocm.vision_ablation.config import (
     CANONICAL_WARMUP_RATIO,
     WANDB_PROJECT,
     AblationArmConfig,
+    DatasetProfile,
     VisionMode,
     get_arm_config,
+    get_full_union_arm_config,
+)
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.union_dataset import (
+    prepare_full_union_dataset,
 )
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.param_groups import (
     collect_leaf_visual_module_names,
@@ -778,7 +783,10 @@ def run_arm(
 
     work_root = work_root.expanduser().resolve()
     work_root.mkdir(parents=True, exist_ok=True)
-    data_dir, train_ds, val_ds, mix = prepare_canonical_dataset(work_root)
+    if config.dataset_profile == "full_union":
+        data_dir, train_ds, val_ds, mix = prepare_full_union_dataset(work_root)
+    else:
+        data_dir, train_ds, val_ds, mix = prepare_canonical_dataset(work_root)
 
     model, tokenizer, setup_info = build_model_and_tokenizer(config)
 
@@ -793,10 +801,23 @@ def run_arm(
         response_part="<|im_start|>assistant\n",
     )
 
-    # Collator & pixel-budget sanity gate.
+    # Collator & pixel-budget sanity gate (always select two full-page rows).
     scripts = [detect_script(a) for a in train_ds.column("answer")]
-    idx_he = next(i for i, s in enumerate(scripts) if s == "hebrew")
-    idx_other = next((i for i, s in enumerate(scripts) if s == "arabic"), (idx_he + 1) % len(train_ds))
+    tasks = train_ds.column("task")
+    idx_he = next(
+        i for i, (s, t) in enumerate(zip(scripts, tasks))
+        if s == "hebrew" and t == "fragment_transcribe"
+    )
+    idx_other = next(
+        (
+            i for i, (s, t) in enumerate(zip(scripts, tasks))
+            if s == "arabic" and t == "fragment_transcribe"
+        ),
+        next(
+            i for i, t in enumerate(tasks)
+            if i != idx_he and t == "fragment_transcribe"
+        ),
+    )
     sample_batch = collator([train_ds[idx_he], train_ds[idx_other]])
     pv = sample_batch["pixel_values"]
     assert pv is not None and pv.shape[0] > 40_000, (
@@ -817,7 +838,8 @@ def run_arm(
     torch.cuda.empty_cache()
     print(f"grad gate OK: {grad_gate_summary}", flush=True)
 
-    max_steps = 2 if smoke_only else CANONICAL_MAX_STEPS
+    full_steps = config.max_steps
+    max_steps = 2 if smoke_only else full_steps
     out_dir = work_root / (f"smoke_{config.output_dir}" if smoke_only else config.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     resume_root = work_root / f"resume_{config.arm_id}"
@@ -829,12 +851,29 @@ def run_arm(
 
     order = materialize_order(
         len(train_ds),
-        epochs_for(CANONICAL_MAX_STEPS, len(train_ds), CANONICAL_BATCH_SIZE, CANONICAL_GRAD_ACCUM),
+        epochs_for(full_steps, len(train_ds), CANONICAL_BATCH_SIZE, CANONICAL_GRAD_ACCUM),
         seed=CANONICAL_ORDER_SEED,
     )
     order_sha = json_hash([int(i) for i in order])
-    assert order_sha == CANONICAL_ORDER_SHA256, (
-        f"Deterministic row order SHA256 drifted: {order_sha} != {CANONICAL_ORDER_SHA256}"
+    if config.dataset_profile == "novel_v1":
+        assert order_sha == CANONICAL_ORDER_SHA256, (
+            f"Deterministic row order SHA256 drifted: {order_sha} != {CANONICAL_ORDER_SHA256}"
+        )
+    else:
+        expected_rows = full_steps * CANONICAL_BATCH_SIZE * CANONICAL_GRAD_ACCUM
+        assert len(train_ds) == expected_rows, (
+            f"full_union expected {expected_rows} rows for {full_steps} single-pass steps, got {len(train_ds)}"
+        )
+
+    dataset_repo_id = (
+        "genizah_full_union_v24a_v25a_novel_v1"
+        if config.dataset_profile == "full_union"
+        else CANONICAL_DATASET_REPO
+    )
+    dataset_rev_id = (
+        json_hash(mix.get("sources", []))[:40]
+        if config.dataset_profile == "full_union"
+        else CANONICAL_DATASET_REVISION
     )
 
     plan = build_session_plan(
@@ -845,14 +884,15 @@ def run_arm(
         per_device_batch=CANONICAL_BATCH_SIZE,
         grad_accum=CANONICAL_GRAD_ACCUM,
         learning_rate=config.lm_lora_lr,
-        warmup_ratio=CANONICAL_WARMUP_RATIO,
+        warmup_ratio=config.warmup_ratio,
         lr_scheduler_type="cosine",
         optim="adamw_8bit",
-        dataset_repo=CANONICAL_DATASET_REPO,
-        dataset_revision=CANONICAL_DATASET_REVISION,
+        dataset_repo=dataset_repo_id,
+        dataset_revision=dataset_rev_id,
         warm_repo=CANONICAL_WARM_REPO,
         warm_revision=CANONICAL_WARM_REVISION,
     )
+    plan["dataset_profile"] = config.dataset_profile
     plan["vision_mode"] = config.vision_mode
     plan["lr_map"] = config.lr_map()
 
@@ -871,12 +911,16 @@ def run_arm(
         tags=list(config.wandb_tags) + (["smoke"] if smoke_only else []),
         config={
             "arm_id": config.arm_id,
+            "dataset_profile": config.dataset_profile,
             "vision_mode": config.vision_mode,
             "lr_map": config.lr_map(),
+            "warmup_ratio": config.warmup_ratio,
             "weight_decay": config.weight_decay,
             "vram_cap_gb": config.vram_cap_gb,
-            "dataset_repo": CANONICAL_DATASET_REPO,
-            "dataset_revision": CANONICAL_DATASET_REVISION,
+            "dataset_repo": dataset_repo_id,
+            "dataset_revision": dataset_rev_id,
+            "train_rows": len(train_ds),
+            "val_rows": len(val_ds),
             "warm_ckpt": f"{CANONICAL_WARM_REPO}@{CANONICAL_WARM_REVISION}",
             "order_sha256": order_sha,
             "gpu": gpu_name,
@@ -884,7 +928,7 @@ def run_arm(
             "resume_step": resume_step,
             "smoke_only": smoke_only,
             "setup_info": setup_info,
-            "mixture": mix.get("config", {}),
+            "mixture": mix.get("config", mix),
         },
         allow_val_change=True,
     )
@@ -898,15 +942,15 @@ def run_arm(
         dataloader_pin_memory=True,
         max_steps=max_steps,
         learning_rate=config.lm_lora_lr,
-        warmup_ratio=CANONICAL_WARMUP_RATIO,
+        warmup_ratio=config.warmup_ratio,
         lr_scheduler_type="cosine",
         weight_decay=config.weight_decay,
         logging_steps=1 if smoke_only else 10,
         eval_strategy="no" if smoke_only else "steps",
-        eval_steps=100,
+        eval_steps=config.eval_steps,
         per_device_eval_batch_size=1,
-        save_steps=2 if smoke_only else 50,
-        save_total_limit=2,
+        save_steps=2 if smoke_only else config.save_steps,
+        save_total_limit=3 if config.dataset_profile == "full_union" else 2,
         push_to_hub=not effective_skip_push,
         hub_model_id=config.ckpt_repo,
         hub_strategy="checkpoint",
@@ -980,15 +1024,19 @@ def run_arm(
     # Persist manifest before step 1.
     manifest = {
         "arm_id": config.arm_id,
+        "dataset_profile": config.dataset_profile,
         "vision_mode": config.vision_mode,
         "lr_map": config.lr_map(),
+        "warmup_ratio": config.warmup_ratio,
         "vram_cap_gb": config.vram_cap_gb,
         "gpu": gpu_name,
         "vram_bytes": torch.cuda.get_device_properties(0).total_memory,
         "hip": torch.version.hip,
         "cuda": torch.version.cuda,
-        "dataset_repo": CANONICAL_DATASET_REPO,
-        "dataset_revision": CANONICAL_DATASET_REVISION,
+        "dataset_repo": dataset_repo_id,
+        "dataset_revision": dataset_rev_id,
+        "train_rows": len(train_ds),
+        "val_rows": len(val_ds),
         "warm_repo": CANONICAL_WARM_REPO,
         "warm_revision": CANONICAL_WARM_REVISION,
         "order_sha256": order_sha,
@@ -1106,7 +1154,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--vision-mode",
         choices=("lora", "merger_full", "full_vision"),
         required=True,
-        help="Ablation arm: lora (control), merger_full (Arm 1), or full_vision (Arm 2).",
+        help="Ablation arm: lora (control), merger_full (Arm 1), or full_vision (Arm 2 / Arm 3).",
+    )
+    parser.add_argument(
+        "--dataset-profile",
+        choices=("novel_v1", "full_union"),
+        default="novel_v1",
+        help="Dataset profile: novel_v1 (2,608 rows / 326 steps) or full_union (9,776 unique rows / 1,222 steps).",
     )
     parser.add_argument(
         "--work-root",
@@ -1117,8 +1171,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--vram-cap-gb",
         type=float,
-        default=25.0,
-        help="Safe allocated VRAM ceiling in GB (default 25.0 for display-attached 32 GB R9700).",
+        default=None,
+        help="Safe allocated VRAM ceiling in GB (default 25.0 for novel_v1, 29.0 for headless full_union).",
     )
     parser.add_argument(
         "--frob-every-steps",
@@ -1158,11 +1212,22 @@ def main(argv: Optional[List[str]] = None) -> None:
     """
     args = parse_args(argv)
     mode: VisionMode = args.vision_mode
-    config = get_arm_config(
-        mode,
-        vram_cap_gb=args.vram_cap_gb,
-        frob_every_steps=args.frob_every_steps,
-    )
+    profile: DatasetProfile = args.dataset_profile
+    if profile == "full_union":
+        if mode != "full_vision":
+            raise ValueError(
+                f"dataset-profile=full_union currently supports --vision-mode full_vision (Arm 3), got {mode!r}"
+            )
+        config = get_full_union_arm_config(
+            vram_cap_gb=29.0 if args.vram_cap_gb is None else args.vram_cap_gb,
+            frob_every_steps=args.frob_every_steps,
+        )
+    else:
+        config = get_arm_config(
+            mode,
+            vram_cap_gb=25.0 if args.vram_cap_gb is None else args.vram_cap_gb,
+            frob_every_steps=args.frob_every_steps,
+        )
     state = run_arm(
         config,
         work_root=args.work_root,
