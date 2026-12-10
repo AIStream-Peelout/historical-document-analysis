@@ -248,6 +248,31 @@ def facets_of(row: Mapping[str, Any]) -> List[str]:
     return sorted(out)
 
 
+def source_view_id(manifest_row: Mapping[str, Any], image_sha1: str) -> str:
+    """Identify the physical source image and crop across alternate encodings or rotations.
+
+    :param manifest_row: Reviewed manifest row with source provenance when available.
+    :param image_sha1: Export photo identity for legacy rows without a source pointer.
+    :return: Stable source-view digest.
+    """
+    edition = manifest_row.get("edition") or {}
+    annotation = edition.get("annotation_source") or {}
+    origin = (annotation.get("canvas") or manifest_row.get("source_photo_url")
+              or manifest_row.get("image_sha256") or image_sha1)
+    origin = origin.removeprefix("https://").removeprefix("http://")
+    if not annotation.get("canvas") and origin.rstrip("/").endswith(("/manifest", "/manifest.json")):
+        from .holdout_v2 import fl_ids
+
+        page_ids = fl_ids(Path(manifest_row.get("image_path") or "").name)
+        if len(page_ids) == 1:
+            origin = "ktiv:" + page_ids[0]
+        elif manifest_row.get("source_canvas_index") is not None:
+            origin = f"{origin}#canvas-{manifest_row['source_canvas_index']}"
+        else:
+            raise ValueError("Source manifest URL requires a physical page ID or canvas index")
+    return text_sha256(json.dumps([origin, manifest_row.get("crop") or None]))
+
+
 def join(manifest: Sequence[Mapping[str, Any]], export: Sequence[Mapping[str, Any]],
          cands: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[Dict[str, Any]]:
     """The export's rows with their manifest records and strata.
@@ -261,13 +286,18 @@ def join(manifest: Sequence[Mapping[str, Any]], export: Sequence[Mapping[str, An
     """
     by_stem = {m["stem"]: m for m in manifest}
     out: List[Dict[str, Any]] = []
+    seen_source_views = set()
     for row in export:
         m = by_stem.get(row["stem"])
         if m is None:
             raise ValueError(f"export stem {row['stem']} is not in the manifest: the export is not from this build")
         if SPLITS.get(m.get("split"), m.get("split")) != row["split"]:
             raise ValueError(f"stem {row['stem']}: export split {row['split']}, manifest split {m.get('split')}")
-        joined = {**row, "manifest": dict(m), "approval_kind": approval_kind(m),
+        source_view = source_view_id(m, row["image_sha1"])
+        if m.get("edition") and source_view in seen_source_views:
+            raise ValueError(f"Repeated edition source view in release export for {row['stem']}")
+        seen_source_views.add(source_view)
+        joined = {**row, "source_view_id": source_view, "manifest": dict(m), "approval_kind": approval_kind(m),
                   "remedy_class": m.get("remedy_class") or "unknown",
                   "script_class": script_class(m, row["answer"], (cands or {}).get(m.get("row_id"))),
                   "source": m.get("source"), "document_group": m.get("document_group") or row["stem"]}
@@ -404,7 +434,8 @@ def item_and_key(row: Mapping[str, Any], item_id: str, image_path: Path) -> Tupl
            "split": row["split"], "approval_kind": row["approval_kind"], "remedy_class": row["remedy_class"],
            "script_class": row["script_class"], "source": row["source"], "document_group": row["document_group"],
            "facets": list(row["facets"]), "drawn_for": row["drawn_for"], "image_sha1": row["image_sha1"],
-           "answer_sha256": text_sha256(row["answer"]), "export_image_sha256": file_sha256(Path(row["image_path"]))}
+           "answer_sha256": text_sha256(row["answer"]), "export_image_sha256": file_sha256(Path(row["image_path"])),
+           "source_view_id": source_view_id(m, row["image_sha1"])}
     return item, key
 
 
@@ -438,6 +469,17 @@ def write_audit(sample: Sequence[Mapping[str, Any]], name: str, items_path: Path
     return keys
 
 
+def require_active_candidate(build_dir: Path) -> None:
+    """Stop release work on a dataset withdrawn after an integrity finding.
+
+    :param build_dir: Directory containing the manifest and any explicit release hold.
+    :raises SystemExit: If the dataset has been withdrawn.
+    """
+    hold = Path(build_dir) / "RELEASE_HOLD.json"
+    if hold.exists():
+        raise SystemExit(f"Dataset withdrawn from release and training. See {hold}")
+
+
 def draw_record(name: str, manifest_path: Path, export_dir: Path, keys: Sequence[Mapping[str, Any]],
                 per_stratum: int, per_facet: int, seed: int, min_items: int) -> Dict[str, Any]:
     """What a release sample was drawn from and how (written at draw time, checked at verify time).
@@ -452,6 +494,7 @@ def draw_record(name: str, manifest_path: Path, export_dir: Path, keys: Sequence
     :param min_items: Draw parameter (also the pass rule's minimum judged items).
     :return: The record.
     """
+    require_active_candidate(manifest_path.parent)
     return {"name": name, "manifest_path": str(manifest_path), "manifest_sha256": file_sha256(manifest_path),
             "export_dir": str(export_dir), "export_files": file_digests(export_row_files(export_dir)),
             "image_inventory": image_inventory(export_dir, load_export(export_dir)),
@@ -486,6 +529,7 @@ def check_draw(record: Mapping[str, Any], manifest: Sequence[Mapping[str, Any]],
     :param cands: Candidates by row id, as given to the draw.
     :return: Problems.
     """
+    require_active_candidate(manifest_path.parent)
     problems: List[str] = []
     if file_sha256(manifest_path) != record["manifest_sha256"]:
         problems.append("the manifest changed since the draw")
@@ -503,7 +547,8 @@ def check_draw(record: Mapping[str, Any], manifest: Sequence[Mapping[str, Any]],
         problems.append("drawing again with the recorded parameters gives another sample")
     for row, key in zip(again, keys):
         image_sha = row["image_sha1"]
-        if (key.get("answer_sha256") != text_sha256(row["answer"]) or key.get("image_sha1") != image_sha
+        if (key.get("source_view_id", row["source_view_id"]) != row["source_view_id"]
+                or key.get("answer_sha256") != text_sha256(row["answer"]) or key.get("image_sha1") != image_sha
                 or key.get("export_image_sha256") != record.get("image_inventory", {}).get(f"{image_sha}.jpg")):
             problems.append(f"the key answer or photo differs for {row['stem']}")
     return problems
@@ -632,7 +677,8 @@ def marker(name: str, verdict: Mapping[str, Any], key: Sequence[Mapping[str, Any
             "verdict": dict(verdict), "image_inventory": images,
             "item_ids": [k["item_id"] for k in key], "stems": [k["stem"] for k in key],
             "items": [{"item_id": k["item_id"], "stem": k["stem"], "answer_sha256": k.get("answer_sha256"),
-                       "image_sha1": k.get("image_sha1"), "export_image_sha256": k.get("export_image_sha256")}
+                       "image_sha1": k.get("image_sha1"), "export_image_sha256": k.get("export_image_sha256"),
+                       "source_view_id": k.get("source_view_id", k.get("image_sha1"))}
                       for k in key],
             "manifest_path": str(manifest_path), "manifest_sha256": file_sha256(manifest_path),
             "export_files": file_digests(export_files), "bound_exports": [],
@@ -667,6 +713,10 @@ def require_production_verdict(content: Mapping[str, Any]) -> None:
         values = {item.get(field) for item in items}
         if None in values or len(values) != n:
             raise SystemExit(f"NOT RELEASED: repeated or absent audit {field}")
+    if any("source_view_id" in item for item in items):
+        views = {item.get("source_view_id") for item in items}
+        if None in views or len(views) != n:
+            raise SystemExit("NOT RELEASED: repeated or absent source view in the audit sample")
     if any(not item.get("export_image_sha256") or
            images.get(f"{item['image_sha1']}.jpg") != item["export_image_sha256"] for item in items):
         raise SystemExit("NOT RELEASED: an audited item has no matching photo in the image inventory")
@@ -680,6 +730,7 @@ def write_marker(build_dir: Path, content: Mapping[str, Any]) -> Path:
     :return: The marker path.
     :raises FileExistsError: When a marker exists (a failed export is not audited again until it passes).
     """
+    require_active_candidate(build_dir)
     if content.get("scope") == "diagnostic":
         path = build_dir / "DIAGNOSTIC_AUDIT.json"
     else:
@@ -789,6 +840,7 @@ def require_release(build_dir: Path, export_files: Sequence[Path]) -> Dict[str, 
     :return: The marker.
     :raises SystemExit: When the production verdict, manifest, complete set of splits or image inventory differs.
     """
+    require_active_candidate(build_dir)
     path = Path(build_dir) / MARKER_NAME
     if not path.is_file():
         raise SystemExit(f"NOT RELEASED: no release audit at {path}. Draw and judge one "

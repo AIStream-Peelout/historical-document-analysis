@@ -610,6 +610,8 @@ def build(pairs: Sequence[Mapping[str, Any]], cands: Mapping[str, Mapping[str, A
                          "target_chars": len(text), "target_tokens": int(tokens or 0), "image_width": width,
                          "image_height": height, "_split": split})
             ev = p["evidence"]
+            original_image = next((im for im in cand.get("images", []) if im.get("sha256") == sha), {})
+            source_photo_url = original_image.get("url") or original_image.get("image_url")
             manifest.append({
                 "stem": stem, "split": split, "pair_id": p["pair_id"], "row_id": p["row_id"],
                 "side_keys": p["side_keys"], "source": p["source"], "document_group": p["document_group"],
@@ -620,6 +622,9 @@ def build(pairs: Sequence[Mapping[str, Any]], cands: Mapping[str, Mapping[str, A
                 "gate_flags": p["flags"], "remedy_class": rclass, "clean_flags": cflags, "clean_changes": len(log),
                 "scrambled_lines": answer.scrambled_lines, "approval": dict(p["approval"]),
                 "row_image_sha256": file_sha256(image) if write_images else None,
+                **({"source_photo_url": source_photo_url} if p.get("edition") and source_photo_url else {}),
+                **({"source_canvas_index": original_image["canvas_index"]}
+                   if p.get("edition") and original_image.get("canvas_index") is not None else {}),
                 "open_lines_settled": sum(len(e.get("lines") or []) for e in p.get("open_lines") or []),
                 "tier": tier, **({"edition": p["edition"]} if p.get("edition") else {}),
                 "script": textnorm.script_family(text) if p["script"] != "mixed" else "mixed", "ja_signal": ja,

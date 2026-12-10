@@ -458,3 +458,41 @@ def test_cli_draw_verify_and_refusals(tmp_path: Path, min_items: int) -> None:
             ra.require_release(build, ra.export_row_files(export))
     with pytest.raises(FileExistsError):
         cli.main(["verify", *common])
+
+
+def test_reencoded_source_canvas_cannot_count_as_two_release_items(tmp_path: Path) -> None:
+    """Keep a reused source canvas from contributing two different JPEGs to the draw.
+
+    :param tmp_path: Synthetic distinct-photo export.
+    """
+    export, manifest = make_export(tmp_path, 3)
+    for m in manifest[:2]:
+        m["edition"] = {"annotation_source": {"canvas": "https://example.test/f1"}}
+    with pytest.raises(ValueError, match="Repeated edition source view"):
+        ra.draw(manifest, ra.load_export(export))
+
+
+def test_two_manuscript_faces_under_one_iiif_manifest() -> None:
+    """Use the physical leaf ID when the catalogue URL identifies a whole manuscript."""
+    record = {"source_photo_url": "https://example.test/manuscript/manifest"}
+    recto = ra.source_view_id(dict(record, image_path="/old/recto_FL169671260.jpg"), "a")
+    assert recto == ra.source_view_id(dict(record, image_path="/new/copy_FL169671260.jpg"), "b")
+    assert recto != ra.source_view_id(dict(record, image_path="/old/verso_FL169671261.jpg"), "c")
+    assert ra.source_view_id(dict(record, source_canvas_index=0), "a") != ra.source_view_id(
+        dict(record, source_canvas_index=1), "b")
+    with pytest.raises(ValueError, match="physical page"):
+        ra.source_view_id(record, "d")
+
+
+def test_withdrawn_build_rejects_release_and_judging(tmp_path: Path) -> None:
+    """Reject withheld datasets before scoring or trusting existing release files.
+
+    :param tmp_path: Synthetic build directory with an explicit integrity hold.
+    """
+    (tmp_path / "RELEASE_HOLD.json").write_text("{}")
+    with pytest.raises(SystemExit, match="withdrawn"):
+        ra.check_draw({}, [], [], tmp_path / "manifest.jsonl", tmp_path, [])
+    with pytest.raises(SystemExit, match="withdrawn"):
+        ra.write_marker(tmp_path, {})
+    with pytest.raises(SystemExit, match="withdrawn"):
+        ra.require_release(tmp_path, [])

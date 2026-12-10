@@ -17,6 +17,10 @@ from .edition_assembly import view_key, write_records
 from .edition_lines import digest
 
 
+POSITIVE_EXPOSURE = ("cached_exact_photo", "cached_photo_hits", "previous_export_near_photo", "open_eval_text",
+                     "historical_text", "novel_v2_text", "historical_photo", "novel_v2_photo")
+
+
 def key(row: dict) -> tuple:
     """Identify one edition and exact photograph transformation.
 
@@ -158,9 +162,7 @@ def prepare(args: argparse.Namespace, stage: Path) -> dict:
     views = br.load_jsonl(args.views)
     checks = br.load_jsonl(args.checks)
     exposure = {key(c): c for c in checks}
-    positive = ("cached_exact_photo", "cached_photo_hits", "previous_export_near_photo", "open_eval_text",
-                "historical_text", "novel_v2_text", "historical_photo", "novel_v2_photo")
-    held = {c["document_group"] for c in checks if c["group_held"] or any(c[col] for col in positive)}
+    held = {c["document_group"] for c in checks if c["group_held"] or any(c[col] for col in POSITIVE_EXPOSURE)}
     held.update(v["document_group"] for v in views if v["exposure_status"] == "manuscript_overlap_hold")
     active = [v for v in views if v["exposure_status"] == "passed_completed_checks"]
     if (len(exposure) != len(checks) or len({key(v) for v in active}) != len(active)

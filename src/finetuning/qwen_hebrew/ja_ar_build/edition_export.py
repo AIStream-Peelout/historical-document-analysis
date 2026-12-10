@@ -28,7 +28,8 @@ def verify_export(manifest: list[dict], export: Path) -> int:
     for row in rows:
         m = expected[row["stem"]]
         edition = m["edition"]
-        line_refs = {(edition["pdf_sha256"], line_id) for line_id in edition["line_ids"]}
+        source_namespace = "pgp_annotation" if "annotation_source" in edition else edition["pdf_sha256"]
+        line_refs = {(source_namespace, line_id) for line_id in edition["line_ids"]}
         if (edition["view_sha256"] in seen_views or seen_lines.intersection(line_refs)
                 or len(line_refs) != len(edition["line_ids"])):
             raise ValueError(f"Repeated photographed view or printed line for {row['stem']}")

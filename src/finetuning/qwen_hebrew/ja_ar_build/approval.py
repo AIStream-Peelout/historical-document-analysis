@@ -84,7 +84,10 @@ def edition_review_key(pair: Mapping[str, Any], current: str) -> str:
     """
     evidence = pair["edition"]
     issues = [{k: v for k, v in issue.items() if k != "settled"} for issue in pair["open_lines"]]
-    payload = [current, evidence["pdf_sha256"], evidence["view_sha256"], evidence["line_ids"], issues]
+    # Preserve the historical PDF fingerprint. A native annotation binds its
+    # revision, canvas, contributing blobs and ordered source lines separately.
+    edition_source = evidence["annotation_source"] if "annotation_source" in evidence else evidence["pdf_sha256"]
+    payload = [current, edition_source, evidence["view_sha256"], evidence["line_ids"], issues]
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 

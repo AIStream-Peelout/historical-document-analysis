@@ -79,3 +79,16 @@ def test_explicit_group_hold_blocks_active_sibling(tmp_path: Path) -> None:
     write_records(checks, [])
     with pytest.raises(ValueError, match="Conflicting exposure"):
         ec.prepare(argparse.Namespace(views=views, checks=checks), tmp_path)
+
+
+def test_native_annotation_review_binds_revision_and_contributing_blobs() -> None:
+    """Changing the native annotation source must void a signed review even with identical letters."""
+    from src.finetuning.qwen_hebrew.ja_ar_build.approval import edition_review_key
+    native = {"revision": "r1", "canvas": "c", "blobs": [["c", "record.json", "one"]]}
+    pair = {"open_lines": [], "edition": {"annotation_source": native, "view_sha256": "photo", "line_ids": ["block#1"]}}
+    original = edition_review_key(pair, "final")
+    native["revision"] = "r2"
+    assert edition_review_key(pair, "final") != original
+    native["revision"] = "r1"
+    native["blobs"][0][2] = "two"
+    assert edition_review_key(pair, "final") != original
