@@ -13,9 +13,9 @@ Every arm uses the **exact immutable `novel-v1` workload** so results compare di
 | Arm | Flag | Vision Encoder | Mergers + DeepStack (160.5M) | Language Model | Expected Peak Alloc | Private HF Merged Repo |
 |---|---|---|---|---|---:|---|
 | Baseline (done) | `lora` | LoRA `r=16` (`5e-5`) | Frozen | LoRA `r=16` (`5e-5`) | 16.3 GB | `isaacmg/qwen3-vl-8b-hebrew-novel-v1` |
-| **Arm 1** | `merger_full` | LoRA `r=16` (`5e-5`) | **Full bf16 (`1e-5`)** | LoRA `r=16` (`5e-5`) | ~17.0 GB | `isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm1-merger-rocm` |
-| **Arm 2** | `full_vision` | **`v2.5a` folded + Full bf16 (`1.5e-5`)** | **Full bf16 (`7.5e-6`)** | LoRA `r=16` (`5e-5`) | ~19.8 GB | `isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm2-fullvis-rocm` |
-| **Arm 3 (`full_union`)** | `full_vision` + `--dataset-profile full_union` | **`v2.5a` folded + Full bf16 (`1.0e-5`)** | **Full bf16 (`7.5e-6`)** | LoRA `r=16` (`5e-5`) | ~19.8 GB | `isaacmg/qwen3-vl-8b-hebrew-full-union-arm3-fullvis-rocm` |
+| **Arm 1** | `merger_full` | LoRA `r=16` (`5e-5`) | **Full FP32 weights (`1e-5`)** | LoRA `r=16` (`5e-5`) | ~17.0 GB | `isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm1-merger-rocm` |
+| **Arm 2** | `full_vision` | **`v2.5a` folded + Full FP32 weights (`1.5e-5`)** | **Full FP32 weights (`7.5e-6`)** | LoRA `r=16` (`5e-5`) | ~19.8 GB | `isaacmg/qwen3-vl-8b-hebrew-novel-v1-arm2-fullvis-rocm` |
+| **Arm 3 (`full_union`)** | `full_vision` + `--dataset-profile full_union` | **`v2.5a` folded + full FP32 weights (`1.0e-5`)** | **Full FP32 weights (`7.5e-6`)** | LoRA `r=16` (`5e-5`) | 29 GB cap | `isaacmg/qwen3-vl-8b-hebrew-full-union-arm3-fullvis-rocm` |
 
 ## Arm 3: Full-Union Full-Vision Run (`--dataset-profile full_union`)
 
@@ -28,15 +28,23 @@ Follow-up to Arm 2 (which proved `+0.0160` trained-page absorption on `novel-v1`
   - External Arabic (`muharaf`, `baybars`, `agapet`, `iskandar`): **2,031** (20.8%)
 - **Schedule fixes from Arm 2's telemetry:** `5%` warmup (62 steps vs. 10 in Arm 2) and gentler `1.0e-5` ViT LR (`7.5e-6` mergers, `5e-5` LM LoRA), saving & evaluating every 100 steps (Hub checkpoints pushed continuously, ready for mid-run evaluation at steps 400 / 800 / 1222).
 
-```bash
-# Check which GPU index is headless first:
-rocm-smi --showmemuse
+On the two-card WSL workstation, the Gigabyte R9700 is at PCI address
+`0000:09:00.0`. Check the current HIP ordinal after reboot. Set
+`HIP_VISIBLE_DEVICES` and `ARM3_GPU_PCI_BDF` in the repository's local `.env`.
+The launcher also reads `HF_TOKEN` (or `HF1_TOKEN`), `WANDB_API_KEY`, and the
+ROCm settings from that file. An explicit environment variable takes precedence.
 
-# Launch Arm 3 on the headless 32 GB R9700 (runs 2-step smoke gate first):
-HIP_VISIBLE_DEVICES=1 \
-PYTHON_BIN=/path/to/rocm-venv/bin/python \
-  src/finetuning/qwen_hebrew/rocm/vision_ablation/run_arm3_full_union.sh
+```bash
+source /home/novelrocm/venv/bin/activate
+bash src/finetuning/qwen_hebrew/rocm/vision_ablation/run_arm3_full_union.sh
 ```
+
+Each training process checks the GPU assignment. Trainable full vision and
+merger weights use FP32 storage and BF16 compute. The smoke run writes
+`smoke_outputs_full_union_arm3_fullvis_rocm/checkpoint-2` under `WORK_ROOT`.
+The formal run starts in a fresh process and keeps three rolling local saves
+under `outputs_full_union_arm3_fullvis_rocm`. Rerun the same command to resume
+from the newest complete formal checkpoint.
 
 ## W&B Telemetry (`qwen-hebrew-finetune`)
 

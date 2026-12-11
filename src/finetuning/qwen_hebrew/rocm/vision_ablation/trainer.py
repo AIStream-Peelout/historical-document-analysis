@@ -1,9 +1,12 @@
 """Differential-LR trainer, safety callbacks, and pre/post-training verification gates."""
 
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import torch
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
 from torch import nn
 from transformers import Trainer, TrainerCallback
 
@@ -488,3 +491,125 @@ def resolve_merger_module_names(model: nn.Module) -> List[str]:
             f"Merger module {name!r} is quantized or non-floating (dtype={getattr(weight, 'dtype', None)})"
         )
     return list(MERGER_MODULE_SUFFIXES)
+
+
+def iter_full_weight_modules(model: nn.Module) -> Iterator[Tuple[str, nn.Module, nn.Module]]:
+    """Yield every full-weight (``modules_to_save``) module with its frozen step-0 original.
+
+    :param model: PEFT-wrapped model.
+    :type model: nn.Module
+    :return: Iterator of ``(module_name, trained_copy, frozen_original)``.
+    :rtype: Iterator[Tuple[str, nn.Module, nn.Module]]
+    """
+    for mod_name, mod in model.named_modules():
+        if hasattr(mod, "modules_to_save") and hasattr(mod, "original_module"):
+            yield mod_name, mod.modules_to_save["default"], mod.original_module
+
+
+def cast_full_weights_to_float32(model: nn.Module) -> int:
+    """Store the trainable full-weight copies in float32; frozen originals keep their dtype.
+
+    In bf16 most updates at these learning rates are smaller than half the gap between
+    representable values and round away. Call this before the optimizer is created. The
+    forward pass must then run under autocast, which still computes in bf16.
+
+    :param model: PEFT-wrapped model.
+    :type model: nn.Module
+    :return: Number of parameter tensors now stored in float32.
+    :rtype: int
+    """
+    count = 0
+    for _, trained, _ in iter_full_weight_modules(model):
+        trained.to(dtype=torch.float32)
+        count += sum(1 for _ in trained.parameters())
+    return count
+
+
+def full_weight_dtype_problems(model: nn.Module) -> List[str]:
+    """List trainable full-weight tensors that are not stored in float32.
+
+    :param model: PEFT-wrapped model, for example right after a checkpoint was restored.
+    :type model: nn.Module
+    :return: One line per offending tensor; empty when all are float32.
+    :rtype: List[str]
+    """
+    return [
+        f"{mod_name}.{pname} is {param.dtype}, expected torch.float32"
+        for mod_name, trained, _ in iter_full_weight_modules(model)
+        for pname, param in trained.named_parameters()
+        if param.dtype != torch.float32
+    ]
+
+
+def cast_hidden_states_to_autocast_dtype(module: nn.Module, args: Tuple[Any, ...]) -> Any:
+    """Forward pre-hook casting the first positional input to the active autocast dtype.
+
+    Registered on the first vision block: ``pos_embed`` is not an autocast op, so a float32
+    ``pos_embed`` would otherwise turn the whole vision residual stream into float32.
+
+    :param module: Module about to run (unused).
+    :type module: nn.Module
+    :param args: Positional forward inputs, hidden states first.
+    :type args: Tuple[Any, ...]
+    :return: Inputs with the hidden states cast, or ``None`` (unchanged) outside autocast.
+    :rtype: Any
+    """
+    device_type = args[0].device.type
+    if not torch.is_autocast_enabled(device_type):
+        return None
+    return (args[0].to(dtype=torch.get_autocast_dtype(device_type)), *args[1:])
+
+
+def sync_full_weights_to_merged(model: nn.Module, merged_dir: Path) -> Dict[str, int]:
+    """Make an exported 16-bit model match every trained full-weight tensor exactly.
+
+    Unsloth's ``merged_16bit`` export only looks up ``.weight`` tensors for ``modules_to_save``
+    modules, so trained biases are silently replaced by the base model's. This rewrites any
+    tensor that differs from the trained one (cast to the exported dtype).
+
+    :param model: Trained PEFT model the export was made from.
+    :type model: nn.Module
+    :param merged_dir: Directory holding the exported ``*.safetensors`` shards.
+    :type merged_dir: Path
+    :return: Counts of full-weight tensors checked and of weights and biases rewritten.
+    :rtype: Dict[str, int]
+    :raises AssertionError: If a trained tensor has no same-shaped counterpart in the export.
+    """
+    trained: Dict[str, torch.Tensor] = {
+        f"{mod_name[mod_name.index('visual.'):]}.{pname}": param.detach()
+        for mod_name, module, _ in iter_full_weight_modules(model)
+        for pname, param in module.named_parameters()
+    }
+    counts = {"checked": 0, "weights_rewritten": 0, "biases_rewritten": 0}
+    unseen = set(trained)
+    for shard in sorted(Path(merged_dir).glob("*.safetensors")):
+        with safe_open(str(shard), framework="pt") as reader:
+            metadata = reader.metadata()
+            matches = {
+                key: key[key.index("visual."):]
+                for key in reader.keys()
+                if "visual." in key and key[key.index("visual."):] in trained
+            }
+        if not matches:
+            continue
+        tensors = load_file(str(shard))
+        changed = False
+        for key, name in matches.items():
+            exported = tensors[key]
+            assert exported.shape == trained[name].shape, (
+                f"Exported {key} has shape {tuple(exported.shape)}, "
+                f"trained {tuple(trained[name].shape)}"
+            )
+            expected = trained[name].to(device="cpu", dtype=exported.dtype).contiguous()
+            unseen.discard(name)
+            counts["checked"] += 1
+            if not torch.equal(exported, expected):
+                tensors[key] = expected
+                changed = True
+                counts["biases_rewritten" if name.endswith(".bias") else "weights_rewritten"] += 1
+        if changed:
+            tmp = shard.with_name(shard.name + ".tmp")
+            save_file(tensors, str(tmp), metadata=metadata)
+            tmp.replace(shard)
+    assert not unseen, f"Export is missing {len(unseen)} trained tensors, e.g. {sorted(unseen)[:3]}"
+    return counts

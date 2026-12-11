@@ -270,7 +270,7 @@ def _download_and_unpack_source(spec: DatasetSourceSpec, cache_root: Path) -> Pa
             repo_type="dataset",
             revision=spec.revision,
             local_dir=str(local_dir),
-            allow_patterns=["rows/*", "*.json", "README.md", "images*.tar"],
+            allow_patterns=["rows/*", "*.json", "README.md"],
         )
     )
     manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -278,6 +278,13 @@ def _download_and_unpack_source(spec: DatasetSourceSpec, cache_root: Path) -> Pa
     images_dir = data_dir / "images"
     have_images = len(list(images_dir.glob("*.jpg"))) if images_dir.is_dir() else 0
     if have_images < expected_images:
+        snapshot_download(
+            spec.repo_id,
+            repo_type="dataset",
+            revision=spec.revision,
+            local_dir=str(local_dir),
+            allow_patterns=["images*.tar"],
+        )
         for tar_path in sorted(data_dir.glob("images*.tar")):
             with tarfile.open(tar_path) as tf:
                 tf.extractall(data_dir, filter="data")

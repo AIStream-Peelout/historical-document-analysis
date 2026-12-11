@@ -298,6 +298,7 @@ class VramGuardCallback(TrainerCallback):
         self.breached: bool = False
         self.breach_step: Optional[int] = None
         self.peak_alloc_gb: float = 0.0
+        self.peak_driver_used_gb: Optional[float] = None
 
     def _flush(self) -> None:
         """Release cached allocator blocks to keep display VRAM headroom safe."""
@@ -324,12 +325,20 @@ class VramGuardCallback(TrainerCallback):
             self._flush()
             alloc_gb = float(self._torch.cuda.memory_allocated()) / 1e9
 
-        if alloc_gb > self.vram_cap_gb:
+        used_gb = alloc_gb
+        source = "allocated"
+        if alloc_gb == 0 and reserved_gb == 0:
+            # With the ROCm caching allocator disabled both PyTorch counters stay zero.
+            free, total = self._torch.cuda.mem_get_info()
+            used_gb = (total - free) / 1e9
+            source = "driver-reported usage"
+            self.peak_driver_used_gb = max(self.peak_driver_used_gb or 0.0, used_gb)
+        if used_gb > self.vram_cap_gb:
             self.breached = True
             self.breach_step = int(state.global_step)
             msg = (
                 f"VRAM guard triggered at step {state.global_step}: "
-                f"allocated {alloc_gb:.2f} GB > cap {self.vram_cap_gb:.2f} GB"
+                f"{source} {used_gb:.2f} GB > cap {self.vram_cap_gb:.2f} GB"
             )
             print(f"VRAM GUARD: {msg}", flush=True)
             if self.hard_stop:

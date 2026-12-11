@@ -437,6 +437,21 @@ def test_vram_guard_triggers_clean_stop_on_cap_breach() -> None:
     assert control.should_training_stop is True
 
 
+def test_vram_guard_uses_driver_usage_with_allocator_disabled() -> None:
+    """Request a checkpoint when driver usage crosses the cap with zero allocator counters."""
+    cuda = SimpleNamespace(
+        is_available=lambda: True,
+        memory_allocated=lambda: 0,
+        memory_reserved=lambda: 0,
+        mem_get_info=lambda: (2_000_000_000, 32_000_000_000),
+    )
+    guard = VramGuardCallback(vram_cap_gb=29.0, torch_module=SimpleNamespace(cuda=cuda))
+    control = SimpleNamespace(should_save=False, should_training_stop=False)
+    guard.on_step_end(None, SimpleNamespace(global_step=1), control)
+    assert guard.peak_driver_used_gb == 30.0
+    assert guard.breached and control.should_save and control.should_training_stop
+
+
 def test_loss_alarm_and_warm_start_watch() -> None:
     """LossAlarmCallback must raise LossAlarmError on NaN or excessive loss."""
     cb = LossAlarmCallback(threshold=2.5, rule_description="test", run_label="test")
