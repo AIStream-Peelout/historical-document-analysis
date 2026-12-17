@@ -14,6 +14,8 @@ from src.finetuning.qwen_hebrew.rocm.grpo.config import (
     ARM3_MERGED_REPO,
     ARM3_MERGED_REVISION,
     get_arm4_grpo_config,
+    get_arm4b_grpo_config,
+    get_grpo_preset,
 )
 from src.finetuning.qwen_hebrew.rocm.grpo.loss import (
     grpo_rollout_loss,
@@ -32,6 +34,8 @@ from src.finetuning.qwen_hebrew.rocm.grpo.rewards import (
 from src.finetuning.qwen_hebrew.rocm.grpo.run_grpo import (
     adaptive_max_new_tokens,
     find_latest_local_grpo_checkpoint,
+    generate_group_rollouts,
+    lora_b_median_norm,
     parse_args,
     trim_rollout_token_ids,
     verify_lm_only_lora_gate,
@@ -260,3 +264,157 @@ def test_lm_only_gate_disable_adapter_ref_and_rollout_helpers(tmp_path: Path) ->
     (tmp_path / "checkpoint-100" / "grpo_state.json").write_text(json.dumps({"global_step": 100}))
     found_ckpt = find_latest_local_grpo_checkpoint(tmp_path)
     assert found_ckpt == (tmp_path / "checkpoint-50", 50)
+
+
+def test_arm4b_preset_config_cli_and_validation() -> None:
+    """Arm 4b preset must configure dosed LR/alpha/KL/PPO-2 and isolated HF repos."""
+    cfg = get_arm4b_grpo_config()
+    assert cfg.run_id == "arm4b_grpo_dosed"
+    assert cfg.base_repo == ARM3_MERGED_REPO
+    assert cfg.base_revision == ARM3_MERGED_REVISION
+    assert cfg.lora_r == 16
+    assert cfg.lora_alpha == 32
+    assert cfg.learning_rate == pytest.approx(5e-5)
+    assert cfg.kl_beta == pytest.approx(0.01)
+    assert cfg.ppo_epochs == 2
+    assert cfg.max_steps == 250
+    assert cfg.batch_generate_group is True
+    assert cfg.max_kl_guard == pytest.approx(0.15)
+    assert cfg.ckpt_repo.endswith("arm4b-grpo-rocm-ckpt")
+    assert cfg.merged_repo.endswith("arm4b-grpo-rocm")
+    assert cfg.output_dir == "outputs_arm4b_grpo_rocm"
+
+    args = parse_args(["--preset", "arm4b", "--ppo-epochs", "3", "--no-batch-generate"])
+    resolved = get_grpo_preset(
+        args.preset,
+        max_steps=args.max_steps,
+        group_size=args.group_size,
+        pages_per_step=args.pages_per_step,
+        vram_cap_gb=args.vram_cap_gb,
+        ppo_epochs=args.ppo_epochs,
+        learning_rate=args.learning_rate,
+        kl_beta=args.kl_beta,
+        batch_generate_group=not args.no_batch_generate,
+    )
+    assert resolved.max_steps == 250
+    assert resolved.ppo_epochs == 3
+    assert resolved.batch_generate_group is False
+
+    with pytest.raises(ValueError):
+        get_grpo_preset("unknown")
+    with pytest.raises(ValueError):
+        get_arm4b_grpo_config(ppo_epochs=0)
+    with pytest.raises(ValueError):
+        get_arm4b_grpo_config(kl_beta=-0.01)
+
+
+def test_generate_group_rollouts_batched_and_oom_chunk_fallback() -> None:
+    """Batched rollout generator must call generate once when healthy and halve chunks on OOM."""
+
+    class _DummyTok:
+        def decode(self, ids: torch.Tensor, skip_special_tokens: bool = True) -> str:
+            return "א" * int(ids.numel())
+
+    class _DummyModel:
+        def __init__(self, fail_batch_gt: int) -> None:
+            self.fail_batch_gt = fail_batch_gt
+            self.call_batches: List[int] = []
+
+        def generate(self, **kwargs: object) -> torch.Tensor:
+            n_seq = int(kwargs["num_return_sequences"])  # type: ignore[arg-type]
+            self.call_batches.append(n_seq)
+            if n_seq > self.fail_batch_gt:
+                raise torch.cuda.OutOfMemoryError("simulated OOM")
+            prompt_ids = kwargs["input_ids"]
+            assert isinstance(prompt_ids, torch.Tensor)
+            # Prompt len 3 + 4 generated tokens ending in EOS=2.
+            gen = torch.tensor([[10, 11, 12, 2]], dtype=torch.long).repeat(n_seq, 1)
+            return torch.cat([prompt_ids.repeat(n_seq, 1), gen], dim=1)
+
+    prompt_inputs = {"input_ids": torch.tensor([[1, 2, 3]], dtype=torch.long)}
+    tok = _DummyTok()
+    dev = torch.device("cpu")
+
+    # Healthy batched path: single call with num_return_sequences=4.
+    m_fast = _DummyModel(fail_batch_gt=4)
+    ids_fast, scores_fast, n_toks, gen_s = generate_group_rollouts(
+        m_fast,
+        tok,
+        prompt_inputs,
+        prompt_len=3,
+        answer="אאאא",
+        group_size=4,
+        max_new_tokens=16,
+        temperature=0.7,
+        top_p=0.95,
+        repetition_penalty=1.05,
+        eos_ids=[2],
+        pad_id=0,
+        device=dev,
+        batch_generate=True,
+    )
+    assert m_fast.call_batches == [4]
+    assert len(ids_fast) == 4 and len(scores_fast) == 4
+    assert n_toks == 16 and gen_s >= 0.0
+
+    # OOM fallback path: fails at batch=4, halves to 2+2 and succeeds cleanly.
+    m_oom = _DummyModel(fail_batch_gt=2)
+    ids_oom, scores_oom, n_toks_oom, _ = generate_group_rollouts(
+        m_oom,
+        tok,
+        prompt_inputs,
+        prompt_len=3,
+        answer="אאאא",
+        group_size=4,
+        max_new_tokens=16,
+        temperature=0.7,
+        top_p=0.95,
+        repetition_penalty=1.05,
+        eos_ids=[2],
+        pad_id=0,
+        device=dev,
+        batch_generate=True,
+    )
+    assert m_oom.call_batches == [4, 2, 2]
+    assert len(ids_oom) == 4 and len(scores_oom) == 4 and n_toks_oom == 16
+
+
+def test_lora_b_median_norm_and_ppo_second_epoch_movement() -> None:
+    """PPO epoch 2 must activate non-unit policy ratios and grow lora_B norm cleanly."""
+
+    class _MiniLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = nn.ModuleDict({"q_proj": nn.Linear(6, 8)})
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.language_model["q_proj"](x)
+
+    torch.manual_seed(7)
+    base = _MiniLM()
+    peft_m = get_peft_model(base, LoraConfig(r=2, lora_alpha=4, target_modules=r".*q_proj"))
+    assert lora_b_median_norm(peft_m) == pytest.approx(0.0)
+
+    x = torch.randn(1, 5, 6)
+    labels = torch.tensor([[-100, -100, 1, 3, 5]])
+    with torch.no_grad(), peft_m.disable_adapter():
+        lp_ref, mask = sequence_token_logprobs(peft_m(x), labels)
+
+    opt = torch.optim.AdamW([p for p in peft_m.parameters() if p.requires_grad], lr=5e-2)
+
+    # Epoch 0: ratio == 1.0, KL == 0.0.
+    lp0, _ = sequence_token_logprobs(peft_m(x), labels)
+    lp_old = lp0.detach()
+    loss0, diag0 = grpo_rollout_loss(lp0, lp_old, lp_ref, mask, advantage=1.2, kl_beta=0.01)
+    assert diag0["mean_ratio"] == pytest.approx(1.0, abs=1e-6)
+    loss0.backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    assert lora_b_median_norm(peft_m) > 0.0
+
+    # Epoch 1: policy moved relative to lp_old -> non-unit ratio and strictly positive KL.
+    lp1, _ = sequence_token_logprobs(peft_m(x), labels)
+    loss1, diag1 = grpo_rollout_loss(lp1, lp_old, lp_ref, mask, advantage=1.2, kl_beta=0.01)
+    assert diag1["mean_ratio"] != pytest.approx(1.0, abs=1e-4)
+    assert diag1["kl"] > 0.0
+    assert math.isfinite(loss1.item())

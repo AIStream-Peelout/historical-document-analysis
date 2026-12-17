@@ -14,10 +14,12 @@ Design highlights for the headless 32 GB Radeon AI PRO R9700:
 """
 
 import argparse
+import dataclasses
 import gc
 import json
 import math
 import os
+import statistics
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -30,7 +32,10 @@ from peft import set_peft_model_state_dict
 from safetensors.torch import load_file
 from transformers import AutoImageProcessor, get_cosine_schedule_with_warmup
 
-from src.finetuning.qwen_hebrew.rocm.grpo.config import GrpoConfig, get_arm4_grpo_config
+from src.finetuning.qwen_hebrew.rocm.grpo.config import (
+    GrpoConfig,
+    get_grpo_preset,
+)
 from src.finetuning.qwen_hebrew.rocm.grpo.loss import (
     grpo_rollout_loss,
     sequence_token_logprobs,
@@ -131,6 +136,128 @@ def verify_lm_only_lora_gate(model: torch.nn.Module) -> Dict[str, int]:
         "lm_lora_pairs": len(lm_lora_a),
         "trainable_params": sum(p.numel() for p in model.parameters() if p.requires_grad),
     }
+
+
+def lora_b_median_norm(model: torch.nn.Module) -> float:
+    """Compute the median Frobenius norm of trainable ``lora_B`` tensors for live dosing telemetry.
+
+    :param model: PEFT-wrapped GRPO policy model.
+    :type model: torch.nn.Module
+    :return: Median Frobenius norm across all trainable ``lora_B`` parameters (0.0 if none).
+    :rtype: float
+    """
+    norms = [
+        float(p.detach().float().norm().item())
+        for name, p in model.named_parameters()
+        if p.requires_grad and "lora_B" in name
+    ]
+    return float(statistics.median(norms)) if norms else 0.0
+
+
+def generate_group_rollouts(
+    model: Any,
+    tok: Any,
+    prompt_inputs: Dict[str, Any],
+    prompt_len: int,
+    answer: str,
+    *,
+    group_size: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float,
+    repetition_penalty: float,
+    eos_ids: Sequence[int],
+    pad_id: Optional[int],
+    device: torch.device,
+    batch_generate: bool = True,
+) -> Tuple[List[torch.Tensor], List[RolloutScore], int, float]:
+    """Generate ``group_size`` stochastic rollouts for one page, batching when VRAM allows.
+
+    When ``batch_generate`` is ``True``, attempts ``num_return_sequences=group_size`` so the
+    vision encoder and decoding run in parallel. On ``torch.cuda.OutOfMemoryError``, halves
+    the generation chunk size cleanly down to sequential ``1`` so large pages never crash.
+
+    :param model: Vision-language policy model already switched to inference mode.
+    :param tok: Tokenizer used to decode generated token IDs.
+    :param prompt_inputs: Single-page tokenized inputs on ``device``.
+    :type prompt_inputs: Dict[str, Any]
+    :param prompt_len: Number of prompt tokens preceding generated output.
+    :type prompt_len: int
+    :param answer: Ground-truth page transcription for exact ``-CER`` scoring.
+    :type answer: str
+    :param group_size: Total number of rollouts to generate.
+    :type group_size: int
+    :param max_new_tokens: Per-rollout token generation ceiling.
+    :type max_new_tokens: int
+    :param temperature: Sampling temperature.
+    :type temperature: float
+    :param top_p: Nucleus sampling probability threshold.
+    :type top_p: float
+    :param repetition_penalty: Mild repetition penalty during rollout generation.
+    :type repetition_penalty: float
+    :param eos_ids: Valid end-of-sequence token IDs.
+    :type eos_ids: Sequence[int]
+    :param pad_id: Optional pad token ID.
+    :type pad_id: Optional[int]
+    :param device: Target accelerator device.
+    :type device: torch.device
+    :param batch_generate: Enable batched ``num_return_sequences`` generation.
+    :type batch_generate: bool
+    :return: Tuple ``(rollout_ids_list, rollout_scores, total_generated_tokens, gen_seconds)``.
+    :rtype: Tuple[List[torch.Tensor], List[RolloutScore], int, float]
+    """
+    t0 = time.perf_counter()
+    rollout_ids_list: List[torch.Tensor] = []
+    rollout_scores: List[RolloutScore] = []
+    total_gen_tokens = 0
+
+    chunk_size = group_size if (batch_generate and group_size > 1) else 1
+    remaining = group_size
+    while remaining > 0:
+        cur = min(chunk_size, remaining)
+        try:
+            with torch.inference_mode():
+                out_ids = model.generate(
+                    **prompt_inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=True,
+                    temperature=temperature,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    num_return_sequences=cur,
+                    eos_token_id=list(eos_ids),
+                    pad_token_id=pad_id,
+                    use_cache=True,
+                )
+        except torch.cuda.OutOfMemoryError:
+            if cur == 1:
+                raise
+            chunk_size = max(1, cur // 2)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            print(
+                f"GRPO generate OOM at batch={cur}; falling back to chunk_size={chunk_size}",
+                flush=True,
+            )
+            continue
+
+        for seq_idx in range(out_ids.shape[0]):
+            raw_gen = out_ids[seq_idx, prompt_len:].detach().clone()
+            trimmed_ids, found_eos = trim_rollout_token_ids(raw_gen, eos_ids, pad_id)
+            if trimmed_ids.numel() == 0:
+                trimmed_ids = torch.tensor([eos_ids[0]], dtype=torch.long, device=device)
+            hit_limit = (not found_eos) and (raw_gen.numel() >= max_new_tokens)
+            total_gen_tokens += int(trimmed_ids.numel())
+            pred_text = tok.decode(trimmed_ids, skip_special_tokens=True)
+            sc = score_rollout(pred_text, answer, hit_token_limit=hit_limit)
+            rollout_ids_list.append(trimmed_ids)
+            rollout_scores.append(sc)
+            del raw_gen
+        del out_ids
+        remaining -= cur
+
+    return rollout_ids_list, rollout_scores, total_gen_tokens, time.perf_counter() - t0
 
 
 def _resolve_eos_ids(tokenizer: Any) -> Tuple[List[int], Optional[int]]:
@@ -256,20 +383,27 @@ def build_grpo_model_and_optimizer(
         param_groups.append({"params": no_decay_params, "weight_decay": 0.0})
 
     optimizer = bnb.optim.AdamW8bit(param_groups, lr=config.learning_rate)
-    warmup_steps = max(1, int(math.ceil(config.max_steps * config.warmup_ratio)))
+    total_opt_steps = config.max_steps * config.ppo_epochs
+    warmup_steps = max(1, int(math.ceil(total_opt_steps * config.warmup_ratio)))
     scheduler = get_cosine_schedule_with_warmup(
         optimizer,
         num_warmup_steps=warmup_steps,
-        num_training_steps=config.max_steps,
+        num_training_steps=total_opt_steps,
     )
     setup_info = {
         "resolved_base_revision": resolved_rev,
         "warmup_steps": warmup_steps,
+        "total_optimizer_steps": total_opt_steps,
+        "lora_r": config.lora_r,
+        "lora_alpha": config.lora_alpha,
+        "ppo_epochs": config.ppo_epochs,
         **gate_info,
     }
     print(
         f"GRPO model ready: base={config.base_repo}@{config.base_revision[:8]} "
-        f"trainable={gate_info['trainable_params'] / 1e6:.2f}M (LM LoRA only, vision frozen)",
+        f"trainable={gate_info['trainable_params'] / 1e6:.2f}M "
+        f"(r={config.lora_r}, alpha={config.lora_alpha}, lr={config.learning_rate:.1e}, "
+        f"kl_beta={config.kl_beta}, ppo_epochs={config.ppo_epochs}, opt_steps={total_opt_steps})",
         flush=True,
     )
     return model, processor, optimizer, scheduler, setup_info
@@ -390,6 +524,7 @@ def run_grpo(
     eff_max_steps = 2 if smoke_only else config.max_steps
     eff_group_size = 2 if smoke_only else config.group_size
     eff_pages_per_step = 1 if smoke_only else config.pages_per_step
+    eff_ppo_epochs = min(2, config.ppo_epochs) if smoke_only else config.ppo_epochs
     eff_save_steps = 2 if smoke_only else config.save_steps
     eff_push = not (skip_push or smoke_only)
 
@@ -401,7 +536,8 @@ def run_grpo(
     total_vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
     print(
         f"=== Starting {config.run_id} (smoke={smoke_only}, steps={eff_max_steps}, "
-        f"G={eff_group_size}, pages/step={eff_pages_per_step}) ===\n"
+        f"G={eff_group_size}, pages/step={eff_pages_per_step}, ppo_epochs={eff_ppo_epochs}, "
+        f"lr={config.learning_rate:.1e}, kl_beta={config.kl_beta}, alpha={config.lora_alpha}) ===\n"
         f"GPU={gpu_name} VRAM={total_vram_gb:.2f} GB cap={config.vram_cap_gb:.1f} GB",
         flush=True,
     )
@@ -419,11 +555,12 @@ def run_grpo(
     )
     print(f"GRPO pool ready: {pool_stats}", flush=True)
 
-    eff_cfg = get_arm4_grpo_config(
+    eff_cfg = dataclasses.replace(
+        config,
         max_steps=eff_max_steps,
         group_size=eff_group_size,
         pages_per_step=eff_pages_per_step,
-        vram_cap_gb=config.vram_cap_gb,
+        ppo_epochs=eff_ppo_epochs,
     )
     model, processor, optimizer, scheduler, setup_info = build_grpo_model_and_optimizer(eff_cfg)
     tok = processor.tokenizer if hasattr(processor, "tokenizer") else processor
@@ -432,6 +569,7 @@ def run_grpo(
 
     # Resume cleanly if a local checkpoint exists.
     global_step = 0
+    optimizer_step = 0
     stream_cursor = 0
     total_skipped_noisy = 0
     total_skipped_zero_var = 0
@@ -444,10 +582,15 @@ def run_grpo(
         scheduler.load_state_dict(torch.load(ckpt_dir / "scheduler.pt", map_location="cpu"))
         saved_state = json.loads((ckpt_dir / "grpo_state.json").read_text(encoding="utf-8"))
         global_step = int(saved_state["global_step"])
+        optimizer_step = int(saved_state.get("optimizer_step", global_step * eff_ppo_epochs))
         stream_cursor = int(saved_state["stream_cursor"])
         total_skipped_noisy = int(saved_state.get("total_skipped_noisy", 0))
         total_skipped_zero_var = int(saved_state.get("total_skipped_zero_var", 0))
-        print(f"resumed GRPO from {ckpt_dir} at step {global_step}, cursor {stream_cursor}", flush=True)
+        print(
+            f"resumed GRPO from {ckpt_dir} at step {global_step} "
+            f"(opt_step {optimizer_step}), cursor {stream_cursor}",
+            flush=True,
+        )
 
     run_name = f"{config.wandb_run_name}_smoke" if smoke_only else config.wandb_run_name
     wandb.init(
@@ -459,11 +602,19 @@ def run_grpo(
             "base_repo": config.base_repo,
             "base_revision": config.base_revision,
             "max_steps": eff_max_steps,
+            "ppo_epochs": eff_ppo_epochs,
+            "total_optimizer_steps": eff_max_steps * eff_ppo_epochs,
             "group_size": eff_group_size,
             "pages_per_step": eff_pages_per_step,
+            "lora_r": config.lora_r,
+            "lora_alpha": config.lora_alpha,
             "learning_rate": config.learning_rate,
+            "warmup_ratio": config.warmup_ratio,
             "kl_beta": config.kl_beta,
             "clip_eps": config.clip_eps,
+            "batch_generate_group": config.batch_generate_group,
+            "max_kl_guard": config.max_kl_guard,
+            "kl_guard_patience": config.kl_guard_patience,
             "temperature": config.temperature,
             "top_p": config.top_p,
             "repetition_penalty": config.repetition_penalty,
@@ -534,6 +685,8 @@ def run_grpo(
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     torch.cuda.reset_peak_memory_stats()
     vram_breached = False
+    kl_breached = False
+    consecutive_high_kl = 0
 
     while global_step < eff_max_steps:
         step_t0 = time.perf_counter()
@@ -541,10 +694,16 @@ def run_grpo(
         active_pages = 0
         step_skipped_noisy = 0
         step_skipped_zero_var = 0
+        step_gen_tokens = 0
+        step_gen_sec = 0.0
         step_scores: List[RolloutScore] = []
         step_best_cers: List[float] = []
         step_worst_cers: List[float] = []
-        step_diags: List[Dict[str, float]] = []
+        epoch0_diags: List[Dict[str, float]] = []
+        final_epoch_diags: List[Dict[str, float]] = []
+        # CPU cache for PPO epochs 1..ppo_epochs-1 (zero extra GPU VRAM).
+        step_cpu_cache: List[Dict[str, Any]] = []
+        loss_scale = 1.0 / float(eff_pages_per_step * eff_group_size)
 
         while active_pages < eff_pages_per_step:
             if stream_cursor >= len(page_stream):
@@ -561,33 +720,26 @@ def run_grpo(
                 floor=64 if smoke_only else 512,
             )
 
-            # 1. Generate G stochastic rollouts with KV cache.
+            # 1. Generate G stochastic rollouts with KV cache (batched when VRAM allows).
             FastVisionModel.for_inference(model)
-            rollout_ids_list: List[torch.Tensor] = []
-            rollout_scores: List[RolloutScore] = []
-            for _ in range(eff_group_size):
-                with torch.no_grad():
-                    out_ids = model.generate(
-                        **prompt_inputs,
-                        max_new_tokens=max_new,
-                        do_sample=True,
-                        temperature=config.temperature,
-                        top_p=config.top_p,
-                        repetition_penalty=config.repetition_penalty,
-                        eos_token_id=eos_ids,
-                        pad_token_id=pad_id,
-                        use_cache=True,
-                    )
-                raw_gen = out_ids[0, prompt_len:].detach()
-                trimmed_ids, found_eos = trim_rollout_token_ids(raw_gen, eos_ids, pad_id)
-                if trimmed_ids.numel() == 0:
-                    trimmed_ids = torch.tensor([eos_ids[0]], dtype=torch.long, device=device)
-                hit_limit = (not found_eos) and (raw_gen.numel() >= max_new)
-                pred_text = tok.decode(trimmed_ids, skip_special_tokens=True)
-                sc = score_rollout(pred_text, row["answer"], hit_token_limit=hit_limit)
-                rollout_ids_list.append(trimmed_ids)
-                rollout_scores.append(sc)
-                del out_ids, raw_gen
+            rollout_ids_list, rollout_scores, page_gen_toks, page_gen_sec = generate_group_rollouts(
+                model,
+                tok,
+                prompt_inputs,
+                prompt_len,
+                row["answer"],
+                group_size=eff_group_size,
+                max_new_tokens=max_new,
+                temperature=config.temperature,
+                top_p=config.top_p,
+                repetition_penalty=config.repetition_penalty,
+                eos_ids=eos_ids,
+                pad_id=pad_id,
+                device=device,
+                batch_generate=config.batch_generate_group,
+            )
+            step_gen_tokens += page_gen_toks
+            step_gen_sec += page_gen_sec
 
             advantages, status = compute_group_advantages(
                 rollout_scores,
@@ -606,12 +758,12 @@ def run_grpo(
                 torch.cuda.empty_cache()
                 continue
 
-            # 2. Micro-batched GRPO + frozen-Arm-3 KL backward (1 rollout at a time).
+            # 2. Epoch 0: micro-batched GRPO + exact frozen-Arm-3 KL backward (1 rollout at a time).
             active_pages += 1
             step_scores.extend(rollout_scores)
             step_best_cers.append(min(s.cer for s in rollout_scores))
             step_worst_cers.append(max(s.cer for s in rollout_scores))
-            loss_scale = 1.0 / float(eff_pages_per_step * eff_group_size)
+            cached_rollouts: List[Dict[str, Any]] = []
 
             for r_ids, adv in zip(rollout_ids_list, advantages):
                 max_resp = max(1, config.max_seq_length - prompt_len)
@@ -643,9 +795,10 @@ def run_grpo(
                     use_cache=False,
                 ).logits
                 logp_pol, _ = sequence_token_logprobs(pol_logits, labels)
+                logp_old = logp_pol.detach()
                 r_loss, diag = grpo_rollout_loss(
                     logp_pol,
-                    logp_pol.detach(),
+                    logp_old,
                     logp_ref,
                     resp_mask,
                     advantage=adv,
@@ -653,9 +806,30 @@ def run_grpo(
                     clip_eps=config.clip_eps,
                 )
                 (r_loss * loss_scale).backward()
-                step_diags.append(diag)
-                del pol_logits, logp_pol, logp_ref, resp_mask, full_ids, full_attn, labels, r_loss
+                epoch0_diags.append(diag)
 
+                if eff_ppo_epochs > 1:
+                    cached_rollouts.append(
+                        {
+                            "r_ids": r_ids_clamped.detach().cpu(),
+                            "adv": float(adv),
+                            "logp_old": logp_old.cpu(),
+                            "logp_ref": logp_ref.detach().cpu(),
+                            "resp_mask": resp_mask.detach().cpu(),
+                        }
+                    )
+                del pol_logits, logp_pol, logp_old, logp_ref, resp_mask, full_ids, full_attn, labels, r_loss
+
+            if eff_ppo_epochs > 1:
+                step_cpu_cache.append(
+                    {
+                        "prompt_len": prompt_len,
+                        "input_ids": prompt_inputs["input_ids"].detach().cpu(),
+                        "pixel_values": prompt_inputs["pixel_values"].detach().cpu(),
+                        "image_grid_thw": prompt_inputs["image_grid_thw"].detach().cpu(),
+                        "rollouts": cached_rollouts,
+                    }
+                )
             del prompt_inputs, rollout_ids_list
             gc.collect()
             torch.cuda.empty_cache()
@@ -664,6 +838,57 @@ def run_grpo(
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
+        optimizer_step += 1
+        final_epoch_diags = epoch0_diags
+
+        # 3. Additional PPO epochs reusing cached CPU rollouts + exact logp_old / logp_ref.
+        for _ppo_ep in range(1, eff_ppo_epochs):
+            cur_epoch_diags: List[Dict[str, float]] = []
+            FastVisionModel.for_training(model)
+            for page_rec in step_cpu_cache:
+                p_len = int(page_rec["prompt_len"])
+                p_ids = page_rec["input_ids"].to(device)
+                p_pix = page_rec["pixel_values"].to(device)
+                p_grid = page_rec["image_grid_thw"].to(device)
+                for r_rec in page_rec["rollouts"]:
+                    r_ids_dev = r_rec["r_ids"].to(device)
+                    full_ids = torch.cat([p_ids, r_ids_dev], dim=1)
+                    full_attn = torch.ones_like(full_ids)
+                    labels = full_ids.clone()
+                    labels[:, :p_len] = -100
+                    pol_logits = model(
+                        input_ids=full_ids,
+                        attention_mask=full_attn,
+                        pixel_values=p_pix,
+                        image_grid_thw=p_grid,
+                        use_cache=False,
+                    ).logits
+                    logp_pol, _ = sequence_token_logprobs(pol_logits, labels)
+                    r_loss, diag = grpo_rollout_loss(
+                        logp_pol,
+                        r_rec["logp_old"].to(device),
+                        r_rec["logp_ref"].to(device),
+                        r_rec["resp_mask"].to(device),
+                        advantage=r_rec["adv"],
+                        kl_beta=config.kl_beta,
+                        clip_eps=config.clip_eps,
+                    )
+                    (r_loss * loss_scale).backward()
+                    cur_epoch_diags.append(diag)
+                    del pol_logits, logp_pol, full_ids, full_attn, labels, r_ids_dev, r_loss
+                del p_ids, p_pix, p_grid
+                torch.cuda.empty_cache()
+
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm).item())
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            optimizer_step += 1
+            final_epoch_diags = cur_epoch_diags
+
+        step_cpu_cache.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
         global_step += 1
 
         step_sec = time.perf_counter() - step_t0
@@ -681,10 +906,15 @@ def run_grpo(
         loop_rate = sum(1 for s in step_scores if s.has_loop) / len(step_scores)
         limit_rate = sum(1 for s in step_scores if s.hit_token_limit) / len(step_scores)
         collapse_rate = sum(1 for s in step_scores if s.collapsed) / len(step_scores)
-        mean_kl = sum(d["kl"] for d in step_diags) / len(step_diags)
-        mean_pg = sum(d["pg_loss"] for d in step_diags) / len(step_diags)
-        mean_loss = sum(d["loss"] for d in step_diags) / len(step_diags)
+        epoch0_kl = sum(d["kl"] for d in epoch0_diags) / len(epoch0_diags)
+        mean_kl = sum(d["kl"] for d in final_epoch_diags) / len(final_epoch_diags)
+        mean_pg = sum(d["pg_loss"] for d in final_epoch_diags) / len(final_epoch_diags)
+        mean_loss = sum(d["loss"] for d in final_epoch_diags) / len(final_epoch_diags)
+        mean_clip_frac = sum(d["clip_frac"] for d in final_epoch_diags) / len(final_epoch_diags)
+        mean_ratio = sum(d["mean_ratio"] for d in final_epoch_diags) / len(final_epoch_diags)
         cur_lr = float(optimizer.param_groups[0]["lr"])
+        lora_b_norm = lora_b_median_norm(model)
+        tokens_per_sec = float(step_gen_tokens) / max(step_gen_sec, 1e-6)
 
         payload = {
             "grpo/mean_cer": mean_cer,
@@ -696,10 +926,17 @@ def run_grpo(
             "grpo/token_limit_rate": limit_rate,
             "grpo/collapse_rate": collapse_rate,
             "grpo/kl": mean_kl,
+            "grpo/epoch0_kl": epoch0_kl,
             "grpo/pg_loss": mean_pg,
             "grpo/loss": mean_loss,
+            "grpo/clip_frac": mean_clip_frac,
+            "grpo/mean_ratio": mean_ratio,
+            "grpo/lora_b_median_norm": lora_b_norm,
             "grpo/grad_norm": grad_norm,
             "grpo/lr": cur_lr,
+            "grpo/optimizer_step": float(optimizer_step),
+            "grpo/generated_tokens": float(step_gen_tokens),
+            "grpo/tokens_per_sec": tokens_per_sec,
             "grpo/skipped_noisy_step": float(step_skipped_noisy),
             "grpo/skipped_zero_var_step": float(step_skipped_zero_var),
             "grpo/step_sec": step_sec,
@@ -711,26 +948,48 @@ def run_grpo(
             fh.write(json.dumps({"unix_time": time.time(), "step": global_step, "metrics": payload}) + "\n")
         wandb.log(payload, step=global_step)
         print(
-            f"step {global_step:3d}/{eff_max_steps} | cer={mean_cer:.4f} "
+            f"step {global_step:3d}/{eff_max_steps} (opt {optimizer_step}) | cer={mean_cer:.4f} "
             f"(best={payload['grpo/best_of_g_cer']:.4f}) | rew={mean_rew:.3f} | "
-            f"kl={mean_kl:.4f} | loops={loop_rate:.2f} | lr={cur_lr:.2e} | "
+            f"kl={mean_kl:.4f} | clip={mean_clip_frac:.2f} | loraB={lora_b_norm:.3f} | "
+            f"loops={loop_rate:.2f} | lr={cur_lr:.2e} | {tokens_per_sec:.1f} tok/s | "
             f"{step_sec:.1f}s | vram_peak={peak_alloc_gb:.2f}GB",
             flush=True,
         )
 
-        # VRAM safety guard.
+        # VRAM and KL safety guards.
         if alloc_gb > config.vram_cap_gb:
             vram_breached = True
             print(f"VRAM GUARD: allocated {alloc_gb:.2f} GB > cap {config.vram_cap_gb:.2f} GB; saving and stopping", flush=True)
 
-        should_save = (global_step % eff_save_steps == 0) or (global_step >= eff_max_steps) or vram_breached
+        if mean_kl > config.max_kl_guard:
+            consecutive_high_kl += 1
+            if consecutive_high_kl >= config.kl_guard_patience:
+                kl_breached = True
+                print(
+                    f"KL GUARD: mean_kl={mean_kl:.4f} > {config.max_kl_guard:.4f} for "
+                    f"{consecutive_high_kl} consecutive steps; saving and stopping",
+                    flush=True,
+                )
+        else:
+            consecutive_high_kl = 0
+
+        should_save = (
+            (global_step % eff_save_steps == 0)
+            or (global_step >= eff_max_steps)
+            or vram_breached
+            or kl_breached
+        )
         if should_save:
             ckpt_state = {
                 "global_step": global_step,
+                "optimizer_step": optimizer_step,
                 "max_steps": eff_max_steps,
+                "ppo_epochs": eff_ppo_epochs,
                 "stream_cursor": stream_cursor,
                 "total_skipped_noisy": total_skipped_noisy,
                 "total_skipped_zero_var": total_skipped_zero_var,
+                "lora_b_median_norm": round(lora_b_norm, 6),
+                "mean_kl": round(mean_kl, 6),
                 "peak_alloc_gb": round(peak_alloc_gb, 3),
                 "peak_reserved_gb": round(peak_reserved_gb, 3),
             }
@@ -747,7 +1006,7 @@ def run_grpo(
             gc.collect()
             torch.cuda.empty_cache()
 
-        if vram_breached:
+        if vram_breached or kl_breached:
             break
 
     # Final merged 16-bit export (all 351 Arm 3 vision/merger tensors stay bit-identical).
@@ -770,14 +1029,18 @@ def run_grpo(
         "run_id": config.run_id,
         "smoke_only": smoke_only,
         "completed_step": global_step,
+        "optimizer_step": optimizer_step,
         "max_steps": eff_max_steps,
+        "ppo_epochs": eff_ppo_epochs,
         "stream_cursor": stream_cursor,
         "total_skipped_noisy": total_skipped_noisy,
         "total_skipped_zero_var": total_skipped_zero_var,
+        "lora_b_median_norm": round(lora_b_median_norm(model), 6),
         "peak_alloc_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
         "peak_reserved_gb": round(torch.cuda.max_memory_reserved() / 1e9, 3),
         "vram_cap_gb": config.vram_cap_gb,
         "vram_guard_breached": vram_breached,
+        "kl_guard_breached": kl_breached,
         "ckpt_repo": config.ckpt_repo,
         "merged_repo": config.merged_repo,
         "merged_revision": merged_revision,
@@ -789,9 +1052,12 @@ def run_grpo(
     wandb.summary.update(
         {
             "completed_step": global_step,
+            "optimizer_step": optimizer_step,
+            "lora_b_median_norm": final_state["lora_b_median_norm"],
             "peak_alloc_gb": final_state["peak_alloc_gb"],
             "merged_revision": merged_revision,
             "vram_guard_breached": vram_breached,
+            "kl_guard_breached": kl_breached,
         }
     )
     wandb.finish()
@@ -799,7 +1065,7 @@ def run_grpo(
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    """Parse CLI arguments for the Arm 4 ROCm GRPO runner.
+    """Parse CLI arguments for the Arm 4 / Arm 4b ROCm GRPO runner.
 
     :param argv: Optional CLI argument list.
     :type argv: Optional[List[str]]
@@ -807,7 +1073,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     :rtype: argparse.Namespace
     """
     parser = argparse.ArgumentParser(
-        description="Run Arm 4 verifiable -CER GRPO on top of Arm 3 step 1222 (ROCm)."
+        description="Run Arm 4 / Arm 4b verifiable -CER GRPO on top of Arm 3 step 1222 (ROCm)."
+    )
+    parser.add_argument(
+        "--preset",
+        choices=("arm4", "arm4b"),
+        default="arm4",
+        help="Named hyperparameter preset ('arm4' micro-dose pilot or 'arm4b' dosed PPO-2 run).",
     )
     parser.add_argument(
         "--work-root",
@@ -818,8 +1090,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-steps",
         type=int,
-        default=150,
-        help="Total GRPO optimizer steps (default 150).",
+        default=None,
+        help="Override total GRPO rollout steps (default: 150 for arm4, 250 for arm4b).",
     )
     parser.add_argument(
         "--group-size",
@@ -831,7 +1103,30 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--pages-per-step",
         type=int,
         default=4,
-        help="Active pages accumulated per optimizer step (default 4).",
+        help="Active pages accumulated per rollout step (default 4).",
+    )
+    parser.add_argument(
+        "--ppo-epochs",
+        type=int,
+        default=None,
+        help="Override PPO policy epochs per rollout batch (default: 1 for arm4, 2 for arm4b).",
+    )
+    parser.add_argument(
+        "--learning-rate",
+        type=float,
+        default=None,
+        help="Override peak LM LoRA learning rate (default: 1e-5 for arm4, 5e-5 for arm4b).",
+    )
+    parser.add_argument(
+        "--kl-beta",
+        type=float,
+        default=None,
+        help="Override Schulman k3 KL penalty weight (default: 0.04 for arm4, 0.01 for arm4b).",
+    )
+    parser.add_argument(
+        "--no-batch-generate",
+        action="store_true",
+        help="Disable batched num_return_sequences rollout generation and decode sequentially.",
     )
     parser.add_argument(
         "--vram-cap-gb",
@@ -842,7 +1137,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--smoke-only",
         action="store_true",
-        help="Run a 2-step smoke gate (G=2, 1 page/step, no Hub push) before the 150-step pilot.",
+        help="Run a 2-step smoke gate (G=2, 1 page/step, no Hub push) before the full run.",
     )
     parser.add_argument(
         "--skip-push",
@@ -858,17 +1153,22 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[List[str]] = None) -> None:
-    """CLI entry point for Arm 4 GRPO training.
+    """CLI entry point for Arm 4 / Arm 4b GRPO training.
 
     :param argv: Optional CLI argument list.
     :type argv: Optional[List[str]]
     """
     args = parse_args(argv)
-    config = get_arm4_grpo_config(
+    config = get_grpo_preset(
+        args.preset,
         max_steps=args.max_steps,
         group_size=args.group_size,
         pages_per_step=args.pages_per_step,
         vram_cap_gb=args.vram_cap_gb,
+        ppo_epochs=args.ppo_epochs,
+        learning_rate=args.learning_rate,
+        kl_beta=args.kl_beta,
+        batch_generate_group=not args.no_batch_generate,
     )
     state = run_grpo(
         config,

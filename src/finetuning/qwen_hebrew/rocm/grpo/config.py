@@ -1,7 +1,7 @@
 """Immutable pins and hyperparameters for Arm 4 (-CER GRPO on Arm 3 step 1222)."""
 
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.config import (
     CANONICAL_LORA_ALPHA,
@@ -22,7 +22,7 @@ ARM3_MERGED_REVISION: str = "4b44cb2a9bbbd3ce648fa20389c0ab5fe7731fbc"
 class GrpoConfig:
     """Configuration for a verifiable ``-CER`` GRPO post-training run on ROCm.
 
-    :param run_id: Short identifier (e.g. ``arm4_grpo_pilot``).
+    :param run_id: Short identifier (e.g. ``arm4_grpo_pilot`` or ``arm4b_grpo_dosed``).
     :type run_id: str
     :param base_repo: Private Hugging Face merged 16-bit starting checkpoint (Arm 3 step 1222).
     :type base_repo: str
@@ -42,7 +42,7 @@ class GrpoConfig:
     :type lora_alpha: int
     :param learning_rate: Peak learning rate for LM LoRA under cosine decay.
     :type learning_rate: float
-    :param warmup_ratio: Fraction of ``max_steps`` used for linear LR warmup.
+    :param warmup_ratio: Fraction of total optimizer updates used for linear LR warmup.
     :type warmup_ratio: float
     :param weight_decay: Weight decay applied to non-bias LoRA parameters.
     :type weight_decay: float
@@ -52,13 +52,22 @@ class GrpoConfig:
     :type kl_beta: float
     :param clip_eps: PPO/GRPO ratio clipping epsilon.
     :type clip_eps: float
-    :param group_size: Number of stochastic rollouts $G$ sampled per page.
+    :param ppo_epochs: Number of policy optimization epochs per generated rollout batch.
+    :type ppo_epochs: int
+    :param batch_generate_group: When ``True``, generate all ``G`` rollouts in one batched
+        ``num_return_sequences`` call with automatic OOM chunk fallback.
+    :type batch_generate_group: bool
+    :param max_kl_guard: Circuit-breaker mean KL threshold above which training stops early.
+    :type max_kl_guard: float
+    :param kl_guard_patience: Consecutive steps above ``max_kl_guard`` before triggering stop.
+    :type kl_guard_patience: int
+    :param group_size: Number of stochastic rollouts ``G`` sampled per page.
     :type group_size: int
-    :param pages_per_step: Number of active (non-skipped) pages accumulated per optimizer step.
+    :param pages_per_step: Number of active (non-skipped) pages accumulated per rollout step.
     :type pages_per_step: int
-    :param max_steps: Total GRPO optimizer steps.
+    :param max_steps: Total GRPO rollout steps (optimizer updates = ``max_steps * ppo_epochs``).
     :type max_steps: int
-    :param save_steps: Checkpoint save and Hub push cadence (in optimizer steps).
+    :param save_steps: Checkpoint save and Hub push cadence (in rollout steps).
     :type save_steps: int
     :param temperature: Sampling temperature during rollout generation.
     :type temperature: float
@@ -109,6 +118,10 @@ class GrpoConfig:
     max_grad_norm: float = 1.0
     kl_beta: float = 0.04
     clip_eps: float = 0.20
+    ppo_epochs: int = 1
+    batch_generate_group: bool = True
+    max_kl_guard: float = 0.15
+    kl_guard_patience: int = 3
     group_size: int = 4
     pages_per_step: int = 4
     max_steps: int = 150
@@ -151,26 +164,33 @@ class GrpoConfig:
         }
 
 
-def get_arm4_grpo_config(
+def _validate_grpo_params(
     *,
-    max_steps: int = 150,
-    group_size: int = 4,
-    pages_per_step: int = 4,
-    vram_cap_gb: float = 29.0,
-) -> GrpoConfig:
-    """Build a validated :class:`GrpoConfig` for Arm 4 on the headless 32 GB R9700.
+    max_steps: int,
+    group_size: int,
+    pages_per_step: int,
+    vram_cap_gb: float,
+    ppo_epochs: int,
+    learning_rate: float,
+    kl_beta: float,
+) -> None:
+    """Validate numeric bounds shared across GRPO preset builders.
 
-    :param max_steps: Total optimizer steps (default 150).
+    :param max_steps: Total rollout steps.
     :type max_steps: int
-    :param group_size: Number of rollouts per page (default 4).
+    :param group_size: Rollouts per page.
     :type group_size: int
-    :param pages_per_step: Active pages per optimizer update (default 4).
+    :param pages_per_step: Active pages per step.
     :type pages_per_step: int
-    :param vram_cap_gb: Safe allocated VRAM ceiling in GB (default 29.0).
+    :param vram_cap_gb: Safe VRAM ceiling in GB.
     :type vram_cap_gb: float
-    :return: Frozen GRPO configuration.
-    :rtype: GrpoConfig
-    :raises ValueError: If any numeric parameter is invalid.
+    :param ppo_epochs: Optimizer epochs per rollout batch.
+    :type ppo_epochs: int
+    :param learning_rate: Peak learning rate.
+    :type learning_rate: float
+    :param kl_beta: KL regularization weight.
+    :type kl_beta: float
+    :raises ValueError: If any parameter is out of range.
     """
     if max_steps <= 0:
         raise ValueError(f"max_steps must be positive, got {max_steps}")
@@ -180,9 +200,206 @@ def get_arm4_grpo_config(
         raise ValueError(f"pages_per_step must be positive, got {pages_per_step}")
     if vram_cap_gb <= 0:
         raise ValueError(f"vram_cap_gb must be positive, got {vram_cap_gb}")
+    if ppo_epochs <= 0:
+        raise ValueError(f"ppo_epochs must be positive, got {ppo_epochs}")
+    if learning_rate <= 0:
+        raise ValueError(f"learning_rate must be positive, got {learning_rate}")
+    if kl_beta < 0:
+        raise ValueError(f"kl_beta must be non-negative, got {kl_beta}")
+
+
+def get_arm4_grpo_config(
+    *,
+    max_steps: int = 150,
+    group_size: int = 4,
+    pages_per_step: int = 4,
+    vram_cap_gb: float = 29.0,
+    ppo_epochs: int = 1,
+    learning_rate: float = 1e-5,
+    kl_beta: float = 0.04,
+    batch_generate_group: bool = True,
+) -> GrpoConfig:
+    """Build a validated :class:`GrpoConfig` for Arm 4a on the headless 32 GB R9700.
+
+    :param max_steps: Total rollout steps (default 150).
+    :type max_steps: int
+    :param group_size: Number of rollouts per page (default 4).
+    :type group_size: int
+    :param pages_per_step: Active pages per rollout step (default 4).
+    :type pages_per_step: int
+    :param vram_cap_gb: Safe allocated VRAM ceiling in GB (default 29.0).
+    :type vram_cap_gb: float
+    :param ppo_epochs: Policy epochs per rollout batch (default 1).
+    :type ppo_epochs: int
+    :param learning_rate: Peak LM LoRA learning rate (default ``1e-5``).
+    :type learning_rate: float
+    :param kl_beta: Schulman k3 KL penalty weight (default ``0.04``).
+    :type kl_beta: float
+    :param batch_generate_group: Use batched ``num_return_sequences`` rollout generation.
+    :type batch_generate_group: bool
+    :return: Frozen GRPO configuration.
+    :rtype: GrpoConfig
+    :raises ValueError: If any numeric parameter is invalid.
+    """
+    _validate_grpo_params(
+        max_steps=max_steps,
+        group_size=group_size,
+        pages_per_step=pages_per_step,
+        vram_cap_gb=vram_cap_gb,
+        ppo_epochs=ppo_epochs,
+        learning_rate=learning_rate,
+        kl_beta=kl_beta,
+    )
     return GrpoConfig(
         max_steps=max_steps,
         group_size=group_size,
         pages_per_step=pages_per_step,
         vram_cap_gb=vram_cap_gb,
+        ppo_epochs=ppo_epochs,
+        learning_rate=learning_rate,
+        kl_beta=kl_beta,
+        batch_generate_group=batch_generate_group,
     )
+
+
+def get_arm4b_grpo_config(
+    *,
+    max_steps: int = 250,
+    group_size: int = 4,
+    pages_per_step: int = 4,
+    vram_cap_gb: float = 29.0,
+    ppo_epochs: int = 2,
+    learning_rate: float = 5e-5,
+    kl_beta: float = 0.01,
+    batch_generate_group: bool = True,
+) -> GrpoConfig:
+    """Build a properly dosed :class:`GrpoConfig` for Arm 4b on top of Arm 3 step 1222.
+
+    Calibrated directly from Arm 4a's empirical audit (where ``lr=1e-5``, ``lora_alpha=16``,
+    ``kl_beta=0.04``, and 150 single-epoch steps moved ``KL`` to only ``0.00034`` yet still
+    beat Arm 3 on Dev-124, PGP-131, and Religious-140). Targets healthy ``KL ~ 0.005–0.025``
+    via ``lr=5e-5``, ``lora_alpha=32`` (2x scaling), ``kl_beta=0.01``, ``ppo_epochs=2``
+    (500 optimizer updates with active PPO clipping), and a ``max_kl_guard=0.15`` circuit breaker.
+
+    :param max_steps: Total rollout steps (default 250 -> 500 optimizer updates at ``ppo_epochs=2``).
+    :type max_steps: int
+    :param group_size: Number of rollouts per page (default 4).
+    :type group_size: int
+    :param pages_per_step: Active pages per rollout step (default 4).
+    :type pages_per_step: int
+    :param vram_cap_gb: Safe allocated VRAM ceiling in GB (default 29.0).
+    :type vram_cap_gb: float
+    :param ppo_epochs: Policy epochs per rollout batch (default 2).
+    :type ppo_epochs: int
+    :param learning_rate: Peak LM LoRA learning rate (default ``5e-5``).
+    :type learning_rate: float
+    :param kl_beta: Schulman k3 KL penalty weight (default ``0.01``).
+    :type kl_beta: float
+    :param batch_generate_group: Use batched ``num_return_sequences`` rollout generation.
+    :type batch_generate_group: bool
+    :return: Frozen Arm 4b GRPO configuration.
+    :rtype: GrpoConfig
+    :raises ValueError: If any numeric parameter is invalid.
+    """
+    _validate_grpo_params(
+        max_steps=max_steps,
+        group_size=group_size,
+        pages_per_step=pages_per_step,
+        vram_cap_gb=vram_cap_gb,
+        ppo_epochs=ppo_epochs,
+        learning_rate=learning_rate,
+        kl_beta=kl_beta,
+    )
+    return GrpoConfig(
+        run_id="arm4b_grpo_dosed",
+        lora_r=CANONICAL_LORA_R,
+        lora_alpha=CANONICAL_LORA_R * 2,
+        learning_rate=learning_rate,
+        warmup_ratio=0.08,
+        kl_beta=kl_beta,
+        clip_eps=0.20,
+        ppo_epochs=ppo_epochs,
+        batch_generate_group=batch_generate_group,
+        max_kl_guard=0.15,
+        kl_guard_patience=3,
+        group_size=group_size,
+        pages_per_step=pages_per_step,
+        max_steps=max_steps,
+        save_steps=50,
+        vram_cap_gb=vram_cap_gb,
+        ckpt_repo="isaacmg/qwen3-vl-8b-hebrew-arm4b-grpo-rocm-ckpt",
+        merged_repo="isaacmg/qwen3-vl-8b-hebrew-arm4b-grpo-rocm",
+        output_dir="outputs_arm4b_grpo_rocm",
+        wandb_run_name="genizah_arm4b_grpo_rocm",
+        wandb_tags=(
+            "rocm",
+            "r9700",
+            "headless",
+            "arm4b-grpo",
+            "rlvr",
+            "cer-reward",
+            "ppo2",
+            "from-arm3-step1222",
+        ),
+    )
+
+
+def get_grpo_preset(
+    preset: str,
+    *,
+    max_steps: Optional[int] = None,
+    group_size: int = 4,
+    pages_per_step: int = 4,
+    vram_cap_gb: float = 29.0,
+    ppo_epochs: Optional[int] = None,
+    learning_rate: Optional[float] = None,
+    kl_beta: Optional[float] = None,
+    batch_generate_group: bool = True,
+) -> GrpoConfig:
+    """Resolve a named GRPO preset (``arm4`` or ``arm4b``) with optional CLI overrides.
+
+    :param preset: Preset name (``"arm4"`` or ``"arm4b"``).
+    :type preset: str
+    :param max_steps: Optional override for rollout steps.
+    :type max_steps: Optional[int]
+    :param group_size: Number of rollouts per page.
+    :type group_size: int
+    :param pages_per_step: Active pages per rollout step.
+    :type pages_per_step: int
+    :param vram_cap_gb: Safe allocated VRAM ceiling in GB.
+    :type vram_cap_gb: float
+    :param ppo_epochs: Optional override for policy epochs per rollout batch.
+    :type ppo_epochs: Optional[int]
+    :param learning_rate: Optional override for peak LM LoRA learning rate.
+    :type learning_rate: Optional[float]
+    :param kl_beta: Optional override for KL penalty weight.
+    :type kl_beta: Optional[float]
+    :param batch_generate_group: Enable batched ``num_return_sequences`` generation.
+    :type batch_generate_group: bool
+    :return: Frozen :class:`GrpoConfig`.
+    :rtype: GrpoConfig
+    :raises ValueError: If ``preset`` is unknown or any parameter is invalid.
+    """
+    if preset == "arm4":
+        return get_arm4_grpo_config(
+            max_steps=150 if max_steps is None else max_steps,
+            group_size=group_size,
+            pages_per_step=pages_per_step,
+            vram_cap_gb=vram_cap_gb,
+            ppo_epochs=1 if ppo_epochs is None else ppo_epochs,
+            learning_rate=1e-5 if learning_rate is None else learning_rate,
+            kl_beta=0.04 if kl_beta is None else kl_beta,
+            batch_generate_group=batch_generate_group,
+        )
+    if preset == "arm4b":
+        return get_arm4b_grpo_config(
+            max_steps=250 if max_steps is None else max_steps,
+            group_size=group_size,
+            pages_per_step=pages_per_step,
+            vram_cap_gb=vram_cap_gb,
+            ppo_epochs=2 if ppo_epochs is None else ppo_epochs,
+            learning_rate=5e-5 if learning_rate is None else learning_rate,
+            kl_beta=0.01 if kl_beta is None else kl_beta,
+            batch_generate_group=batch_generate_group,
+        )
+    raise ValueError(f"Unknown GRPO preset {preset!r}; expected 'arm4' or 'arm4b'")
