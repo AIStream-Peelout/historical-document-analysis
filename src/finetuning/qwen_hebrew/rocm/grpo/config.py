@@ -61,6 +61,16 @@ class GrpoConfig:
     :type max_kl_guard: float
     :param kl_guard_patience: Consecutive steps above ``max_kl_guard`` before triggering stop.
     :type kl_guard_patience: int
+    :param unfreeze_merger: When ``True``, unfreeze all visual merger & deepstack merger leaf modules
+        via PEFT ``modules_to_save`` in float32.
+    :type unfreeze_merger: bool
+    :param unfreeze_top_vit_blocks: Number of highest-index ViT blocks (e.g. top 6 of 27 -> blocks 21..26)
+        to unfreeze via PEFT ``modules_to_save`` in float32 (``0`` freezes the entire ViT).
+    :type unfreeze_top_vit_blocks: int
+    :param merger_lr: Peak differential learning rate for unfrozen merger modules.
+    :type merger_lr: float
+    :param vision_lr: Peak differential learning rate for unfrozen top ViT blocks.
+    :type vision_lr: float
     :param group_size: Number of stochastic rollouts ``G`` sampled per page.
     :type group_size: int
     :param pages_per_step: Number of active (non-skipped) pages accumulated per rollout step.
@@ -122,6 +132,10 @@ class GrpoConfig:
     batch_generate_group: bool = True
     max_kl_guard: float = 0.15
     kl_guard_patience: int = 3
+    unfreeze_merger: bool = False
+    unfreeze_top_vit_blocks: int = 0
+    merger_lr: float = 5e-6
+    vision_lr: float = 3e-6
     group_size: int = 4
     pages_per_step: int = 4
     max_steps: int = 150
@@ -151,6 +165,14 @@ class GrpoConfig:
         "from-arm3-step1222",
     )
 
+    def has_visual_unfreeze(self) -> bool:
+        """Return whether any visual or merger parameters are unfrozen in this run.
+
+        :return: ``True`` if ``unfreeze_merger`` or ``unfreeze_top_vit_blocks > 0``.
+        :rtype: bool
+        """
+        return bool(self.unfreeze_merger or self.unfreeze_top_vit_blocks > 0)
+
     def domain_shares(self) -> Dict[str, float]:
         """Return target sampling shares across the three Cairo Genizah domains.
 
@@ -173,6 +195,10 @@ def _validate_grpo_params(
     ppo_epochs: int,
     learning_rate: float,
     kl_beta: float,
+    unfreeze_top_vit_blocks: int = 0,
+    merger_lr: float = 5e-6,
+    vision_lr: float = 3e-6,
+    min_reward_std: float = 1e-4,
 ) -> None:
     """Validate numeric bounds shared across GRPO preset builders.
 
@@ -186,10 +212,18 @@ def _validate_grpo_params(
     :type vram_cap_gb: float
     :param ppo_epochs: Optimizer epochs per rollout batch.
     :type ppo_epochs: int
-    :param learning_rate: Peak learning rate.
+    :param learning_rate: Peak LM LoRA learning rate.
     :type learning_rate: float
     :param kl_beta: KL regularization weight.
     :type kl_beta: float
+    :param unfreeze_top_vit_blocks: Count of top ViT blocks to unfreeze (``>= 0``).
+    :type unfreeze_top_vit_blocks: int
+    :param merger_lr: Peak differential learning rate for unfrozen merger modules.
+    :type merger_lr: float
+    :param vision_lr: Peak differential learning rate for unfrozen top ViT blocks.
+    :type vision_lr: float
+    :param min_reward_std: Minimum group reward standard deviation required for an update.
+    :type min_reward_std: float
     :raises ValueError: If any parameter is out of range.
     """
     if max_steps <= 0:
@@ -206,6 +240,12 @@ def _validate_grpo_params(
         raise ValueError(f"learning_rate must be positive, got {learning_rate}")
     if kl_beta < 0:
         raise ValueError(f"kl_beta must be non-negative, got {kl_beta}")
+    if unfreeze_top_vit_blocks < 0:
+        raise ValueError(f"unfreeze_top_vit_blocks must be >= 0, got {unfreeze_top_vit_blocks}")
+    if merger_lr <= 0 or vision_lr <= 0:
+        raise ValueError(f"merger_lr and vision_lr must be positive, got {merger_lr}, {vision_lr}")
+    if min_reward_std < 0:
+        raise ValueError(f"min_reward_std must be non-negative, got {min_reward_std}")
 
 
 def get_arm4_grpo_config(
@@ -344,6 +384,116 @@ def get_arm4b_grpo_config(
     )
 
 
+def get_arm4c_grpo_config(
+    *,
+    max_steps: int = 75,
+    group_size: int = 4,
+    pages_per_step: int = 4,
+    vram_cap_gb: float = 29.0,
+    ppo_epochs: int = 2,
+    learning_rate: float = 3e-5,
+    merger_lr: float = 5e-6,
+    vision_lr: float = 3e-6,
+    kl_beta: float = 0.025,
+    unfreeze_merger: bool = True,
+    unfreeze_top_vit_blocks: int = 6,
+    min_reward_std: float = 0.02,
+    batch_generate_group: bool = True,
+) -> GrpoConfig:
+    """Build a multimodal :class:`GrpoConfig` for Arm 4c on top of Arm 3 step 1222.
+
+    Unlocks ~428M trainable parameters (10x Arm 4b): full visual mergers (160.5M, ``5e-6``),
+    top 6 ViT blocks ``blocks.21..26`` (~95M, ``3e-6``), and rank-64 LM LoRA (~172M, ``3e-5``).
+    Applies every lesson from Arm 4b step 50 vs. step 102: a shorter 75-step (150-update) cosine
+    schedule decaying cleanly to 0 through the ``KL ~ 0.02–0.03`` sweet spot, stronger KL anchor
+    (``kl_beta=0.025``), tighter KL circuit breaker (``max_kl_guard=0.06``), advantage noise floor
+    (``min_reward_std=0.02``), and 15-step checkpoint cadence.
+
+    :param max_steps: Total rollout steps (default 75 -> 150 PPO-2 updates).
+    :type max_steps: int
+    :param group_size: Number of rollouts per page (default 4).
+    :type group_size: int
+    :param pages_per_step: Active pages per rollout step (default 4).
+    :type pages_per_step: int
+    :param vram_cap_gb: Safe allocated VRAM ceiling in GB (default 29.0).
+    :type vram_cap_gb: float
+    :param ppo_epochs: Policy epochs per rollout batch (default 2).
+    :type ppo_epochs: int
+    :param learning_rate: Peak LM LoRA learning rate (default ``3e-5``).
+    :type learning_rate: float
+    :param merger_lr: Peak differential LR for unfrozen merger modules (default ``5e-6``).
+    :type merger_lr: float
+    :param vision_lr: Peak differential LR for unfrozen top ViT blocks (default ``3e-6``).
+    :type vision_lr: float
+    :param kl_beta: Schulman k3 KL penalty weight (default ``0.025``).
+    :type kl_beta: float
+    :param unfreeze_merger: Unfreeze all 12 visual/deepstack merger leaf modules (default ``True``).
+    :type unfreeze_merger: bool
+    :param unfreeze_top_vit_blocks: Number of top ViT blocks to unfreeze (default 6 -> blocks 21..26).
+    :type unfreeze_top_vit_blocks: int
+    :param min_reward_std: Minimum group reward std required to update (default ``0.02``).
+    :type min_reward_std: float
+    :param batch_generate_group: Use batched ``num_return_sequences`` rollout generation.
+    :type batch_generate_group: bool
+    :return: Frozen Arm 4c GRPO configuration.
+    :rtype: GrpoConfig
+    :raises ValueError: If any numeric parameter is invalid.
+    """
+    _validate_grpo_params(
+        max_steps=max_steps,
+        group_size=group_size,
+        pages_per_step=pages_per_step,
+        vram_cap_gb=vram_cap_gb,
+        ppo_epochs=ppo_epochs,
+        learning_rate=learning_rate,
+        kl_beta=kl_beta,
+        unfreeze_top_vit_blocks=unfreeze_top_vit_blocks,
+        merger_lr=merger_lr,
+        vision_lr=vision_lr,
+        min_reward_std=min_reward_std,
+    )
+    return GrpoConfig(
+        run_id="arm4c_grpo_multimodal",
+        lora_r=64,
+        lora_alpha=64,
+        learning_rate=learning_rate,
+        warmup_ratio=0.10,
+        kl_beta=kl_beta,
+        clip_eps=0.20,
+        ppo_epochs=ppo_epochs,
+        batch_generate_group=batch_generate_group,
+        max_kl_guard=0.06,
+        kl_guard_patience=3,
+        unfreeze_merger=unfreeze_merger,
+        unfreeze_top_vit_blocks=unfreeze_top_vit_blocks,
+        merger_lr=merger_lr,
+        vision_lr=vision_lr,
+        min_reward_std=min_reward_std,
+        group_size=group_size,
+        pages_per_step=pages_per_step,
+        max_steps=max_steps,
+        save_steps=15,
+        vram_cap_gb=vram_cap_gb,
+        ckpt_repo="isaacmg/qwen3-vl-8b-hebrew-arm4c-grpo-rocm-ckpt",
+        merged_repo="isaacmg/qwen3-vl-8b-hebrew-arm4c-grpo-rocm",
+        output_dir="outputs_arm4c_grpo_rocm",
+        wandb_run_name="genizah_arm4c_grpo_rocm",
+        wandb_tags=(
+            "rocm",
+            "r9700",
+            "headless",
+            "arm4c-grpo",
+            "multimodal-rlvr",
+            "merger-full",
+            "top6-vit",
+            "lora-r64",
+            "cer-reward",
+            "ppo2",
+            "from-arm3-step1222",
+        ),
+    )
+
+
 def get_grpo_preset(
     preset: str,
     *,
@@ -356,9 +506,9 @@ def get_grpo_preset(
     kl_beta: Optional[float] = None,
     batch_generate_group: bool = True,
 ) -> GrpoConfig:
-    """Resolve a named GRPO preset (``arm4`` or ``arm4b``) with optional CLI overrides.
+    """Resolve a named GRPO preset (``arm4``, ``arm4b``, or ``arm4c``) with optional CLI overrides.
 
-    :param preset: Preset name (``"arm4"`` or ``"arm4b"``).
+    :param preset: Preset name (``"arm4"``, ``"arm4b"``, or ``"arm4c"``).
     :type preset: str
     :param max_steps: Optional override for rollout steps.
     :type max_steps: Optional[int]
@@ -402,4 +552,15 @@ def get_grpo_preset(
             kl_beta=0.01 if kl_beta is None else kl_beta,
             batch_generate_group=batch_generate_group,
         )
-    raise ValueError(f"Unknown GRPO preset {preset!r}; expected 'arm4' or 'arm4b'")
+    if preset == "arm4c":
+        return get_arm4c_grpo_config(
+            max_steps=75 if max_steps is None else max_steps,
+            group_size=group_size,
+            pages_per_step=pages_per_step,
+            vram_cap_gb=vram_cap_gb,
+            ppo_epochs=2 if ppo_epochs is None else ppo_epochs,
+            learning_rate=3e-5 if learning_rate is None else learning_rate,
+            kl_beta=0.025 if kl_beta is None else kl_beta,
+            batch_generate_group=batch_generate_group,
+        )
+    raise ValueError(f"Unknown GRPO preset {preset!r}; expected 'arm4', 'arm4b', or 'arm4c'")

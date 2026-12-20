@@ -14,13 +14,16 @@ Design highlights for the headless 32 GB Radeon AI PRO R9700:
 """
 
 import argparse
+import contextlib
 import dataclasses
 import gc
 import json
 import math
 import os
+import re
 import statistics
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -46,10 +49,22 @@ from src.finetuning.qwen_hebrew.rocm.grpo.rewards import (
     compute_group_advantages,
     score_rollout,
 )
-from src.finetuning.qwen_hebrew.rocm.vision_ablation.param_groups import is_visual_param
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.param_groups import (
+    is_merger_param,
+    is_no_decay_param,
+    is_visual_param,
+)
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.trainer import (
+    cast_full_weights_to_float32,
+    full_weight_dtype_problems,
+    iter_full_weight_modules,
+    sync_full_weights_to_merged,
+)
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.union_dataset import (
     prepare_full_union_dataset,
 )
+
+_VIT_BLOCK_RE = re.compile(r"\.visual\.blocks\.(\d+)\.")
 
 
 def adaptive_max_new_tokens(
@@ -138,6 +153,280 @@ def verify_lm_only_lora_gate(model: torch.nn.Module) -> Dict[str, int]:
     }
 
 
+def grpo_autocast(device: torch.device) -> Any:
+    """Return BF16 CUDA/HIP autocast on GPU or a no-op context on CPU.
+
+    Ensures float32 ``modules_to_save`` weights (Arm 4c merger + top ViT blocks) compute
+    cleanly in BF16 alongside frozen BF16 layers during generation, reference, and training.
+
+    :param device: Active model device.
+    :type device: torch.device
+    :return: Context manager.
+    :rtype: Any
+    """
+    if device.type == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def _vit_block_index(name: str) -> Optional[int]:
+    """Extract the integer ViT block index from a module or parameter name, if present.
+
+    :param name: Qualified module or parameter name.
+    :type name: str
+    :return: Block index or ``None`` if not under ``visual.blocks.<idx>``.
+    :rtype: Optional[int]
+    """
+    m = _VIT_BLOCK_RE.search(f".{name}.")
+    return int(m.group(1)) if m is not None else None
+
+
+def collect_visual_modules_to_save(
+    model: torch.nn.Module,
+    *,
+    unfreeze_merger: bool,
+    unfreeze_top_vit_blocks: int,
+) -> Tuple[List[str], int]:
+    """Collect sorted leaf module paths under ``visual.`` to unfreeze via PEFT ``modules_to_save``.
+
+    :param model: Unwrapped Qwen3-VL base model.
+    :type model: torch.nn.Module
+    :param unfreeze_merger: Include all visual merger and deepstack merger leaf modules.
+    :type unfreeze_merger: bool
+    :param unfreeze_top_vit_blocks: Number of highest-index ViT blocks to include (0 = none).
+    :type unfreeze_top_vit_blocks: int
+    :return: Tuple ``(sorted_leaf_module_names, min_unfrozen_block_idx)`` where
+        ``min_unfrozen_block_idx`` is ``-1`` when ``unfreeze_top_vit_blocks == 0``.
+    :rtype: Tuple[List[str], int]
+    :raises ValueError: If requested visual/merger modules cannot be found or block count exceeds model depth.
+    """
+    if not unfreeze_merger and unfreeze_top_vit_blocks <= 0:
+        return [], -1
+
+    block_indices: set[int] = set()
+    leaf_candidates: List[Tuple[str, Optional[int], bool]] = []
+    for mod_name, mod in model.named_modules():
+        if not is_visual_param(f"{mod_name}.weight"):
+            continue
+        if any(True for _ in mod.children()):
+            continue
+        if not any(True for _ in mod.parameters(recurse=False)):
+            continue
+        idx = mod_name.find("visual.")
+        if idx < 0:
+            continue
+        rel = mod_name[idx:]
+        blk = _vit_block_index(rel)
+        if blk is not None:
+            block_indices.add(blk)
+        leaf_candidates.append((rel, blk, is_merger_param(f"{rel}.weight")))
+
+    min_unfrozen_block = -1
+    if unfreeze_top_vit_blocks > 0:
+        if not block_indices:
+            raise ValueError("No visual.blocks.<idx> leaf modules found on model")
+        max_blk = max(block_indices)
+        min_unfrozen_block = max_blk + 1 - unfreeze_top_vit_blocks
+        if min_unfrozen_block < min(block_indices):
+            raise ValueError(
+                f"Requested top {unfreeze_top_vit_blocks} ViT blocks exceeds available blocks {sorted(block_indices)}"
+            )
+
+    selected: List[str] = []
+    for rel, blk, is_mrg in leaf_candidates:
+        if unfreeze_merger and is_mrg:
+            selected.append(rel)
+        elif unfreeze_top_vit_blocks > 0 and blk is not None and blk >= min_unfrozen_block:
+            selected.append(rel)
+
+    unique_sorted = sorted(set(selected))
+    if not unique_sorted:
+        raise ValueError("collect_visual_modules_to_save matched zero leaf modules")
+    return unique_sorted, min_unfrozen_block
+
+
+def verify_grpo_trainable_gate(
+    model: torch.nn.Module,
+    config: GrpoConfig,
+    *,
+    min_unfrozen_block: int = -1,
+) -> Dict[str, int]:
+    """Assert trainable parameter sets match ``config`` exactly (LM-only or Arm 4c multimodal).
+
+    :param model: PEFT-wrapped GRPO policy model.
+    :type model: torch.nn.Module
+    :param config: Active GRPO configuration.
+    :type config: GrpoConfig
+    :param min_unfrozen_block: Lowest ViT block index allowed to be trainable (``-1`` if none).
+    :type min_unfrozen_block: int
+    :return: Dictionary of trainable tensor and parameter counts per family.
+    :rtype: Dict[str, int]
+    :raises AssertionError: If any forbidden tensor is trainable or expected family is missing.
+    """
+    if not config.has_visual_unfreeze():
+        return verify_lm_only_lora_gate(model)
+
+    lm_lora_a: List[str] = []
+    lm_non_lora: List[str] = []
+    merger_trainable: List[str] = []
+    vit_top_trainable: List[str] = []
+    vit_forbidden: List[str] = []
+    lm_params = 0
+    merger_params = 0
+    vit_params = 0
+
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if not is_visual_param(name):
+            if "lora_" not in name:
+                lm_non_lora.append(name)
+            else:
+                lm_params += p.numel()
+                if "lora_A" in name:
+                    lm_lora_a.append(name)
+            continue
+
+        if is_merger_param(name):
+            if config.unfreeze_merger:
+                merger_trainable.append(name)
+                merger_params += p.numel()
+            else:
+                vit_forbidden.append(name)
+            continue
+
+        blk = _vit_block_index(name)
+        if config.unfreeze_top_vit_blocks > 0 and blk is not None and blk >= min_unfrozen_block:
+            vit_top_trainable.append(name)
+            vit_params += p.numel()
+        else:
+            vit_forbidden.append(name)
+
+    assert not lm_non_lora, f"GRPO gate failed: unexpected non-LoRA LM params ({lm_non_lora[:5]})"
+    assert not vit_forbidden, f"GRPO gate failed: frozen visual params are trainable ({vit_forbidden[:5]})"
+    assert len(lm_lora_a) > 0, "GRPO gate failed: zero trainable LM LoRA tensors"
+    if config.unfreeze_merger:
+        assert len(merger_trainable) > 0, "GRPO gate failed: zero trainable merger tensors"
+    if config.unfreeze_top_vit_blocks > 0:
+        assert len(vit_top_trainable) > 0, "GRPO gate failed: zero trainable top-ViT tensors"
+
+    return {
+        "lm_lora_pairs": len(lm_lora_a),
+        "lm_trainable_params": lm_params,
+        "merger_trainable_tensors": len(merger_trainable),
+        "merger_trainable_params": merger_params,
+        "vision_top_trainable_tensors": len(vit_top_trainable),
+        "vision_top_trainable_params": vit_params,
+        "trainable_params": lm_params + merger_params + vit_params,
+    }
+
+
+def build_grpo_param_groups(
+    model: torch.nn.Module,
+    config: GrpoConfig,
+    *,
+    min_unfrozen_block: int = -1,
+) -> List[Dict[str, Any]]:
+    """Build deterministic differential-LR optimizer parameter groups for GRPO.
+
+    Group 0 is always ``lm_lora`` (at ``config.learning_rate``); unfrozen merger modules
+    receive ``config.merger_lr`` and unfrozen top ViT blocks receive ``config.vision_lr``,
+    with weight decay disabled on biases and norms.
+
+    :param model: PEFT-wrapped GRPO policy model.
+    :type model: torch.nn.Module
+    :param config: Active GRPO configuration.
+    :type config: GrpoConfig
+    :param min_unfrozen_block: Lowest unfrozen ViT block index (``-1`` if none).
+    :type min_unfrozen_block: int
+    :return: Ordered list of PyTorch optimizer parameter group dictionaries.
+    :rtype: List[Dict[str, Any]]
+    :raises ValueError: If any trainable parameter cannot be mapped cleanly.
+    """
+    lr_by_bucket = {
+        "lm_lora": float(config.learning_rate),
+        "merger_full": float(config.merger_lr),
+        "vision_top": float(config.vision_lr),
+    }
+    ordered_keys = [
+        ("lm_lora", True),
+        ("lm_lora", False),
+        ("merger_full", True),
+        ("merger_full", False),
+        ("vision_top", True),
+        ("vision_top", False),
+    ]
+    buckets: "OrderedDict[Tuple[str, bool], List[torch.nn.Parameter]]" = OrderedDict(
+        (k, []) for k in ordered_keys
+    )
+    seen_ids: set[int] = set()
+    for name, p in model.named_parameters():
+        if not p.requires_grad or id(p) in seen_ids:
+            continue
+        seen_ids.add(id(p))
+        if not is_visual_param(name):
+            if "lora_" not in name:
+                raise ValueError(f"Unexpected trainable non-LoRA LM parameter: {name}")
+            bucket = "lm_lora"
+        elif is_merger_param(name):
+            if not config.unfreeze_merger:
+                raise ValueError(f"Unexpected trainable merger parameter: {name}")
+            bucket = "merger_full"
+        else:
+            blk = _vit_block_index(name)
+            if config.unfreeze_top_vit_blocks <= 0 or blk is None or blk < min_unfrozen_block:
+                raise ValueError(f"Unexpected trainable visual parameter: {name}")
+            bucket = "vision_top"
+        use_decay = not is_no_decay_param(name)
+        buckets[(bucket, use_decay)].append(p)
+
+    groups: List[Dict[str, Any]] = []
+    for (bucket, use_decay), params in buckets.items():
+        if not params:
+            continue
+        groups.append(
+            {
+                "params": params,
+                "lr": lr_by_bucket[bucket],
+                "weight_decay": float(config.weight_decay if use_decay else 0.0),
+                "lr_bucket": bucket,
+                "group_name": f"{bucket}_{'decay' if use_decay else 'no_decay'}",
+            }
+        )
+    if not groups or groups[0]["lr_bucket"] != "lm_lora":
+        raise ValueError("Expected optimizer group 0 to be lm_lora")
+    return groups
+
+
+def full_weight_rel_deltas(model: torch.nn.Module) -> Dict[str, float]:
+    """Compute live median relative Frobenius delta vs. frozen Arm 3 for unfrozen visual modules.
+
+    :param model: PEFT-wrapped GRPO policy model.
+    :type model: torch.nn.Module
+    :return: Dictionary with ``merger_rel_delta`` and ``vision_top_rel_delta``.
+    :rtype: Dict[str, float]
+    """
+    merger_deltas: List[float] = []
+    vit_deltas: List[float] = []
+    with torch.no_grad():
+        for mod_name, trained, orig in iter_full_weight_modules(model):
+            t_w = getattr(trained, "weight", None)
+            o_w = getattr(orig, "weight", None)
+            if t_w is None or o_w is None:
+                continue
+            tf = t_w.detach().float()
+            of = o_w.detach().float()
+            rel = float((tf - of).norm().item() / max(float(of.norm().item()), 1e-12))
+            if is_merger_param(f"{mod_name}.weight"):
+                merger_deltas.append(rel)
+            else:
+                vit_deltas.append(rel)
+    return {
+        "merger_rel_delta": float(statistics.median(merger_deltas)) if merger_deltas else 0.0,
+        "vision_top_rel_delta": float(statistics.median(vit_deltas)) if vit_deltas else 0.0,
+    }
+
+
 def lora_b_median_norm(model: torch.nn.Module) -> float:
     """Compute the median Frobenius norm of trainable ``lora_B`` tensors for live dosing telemetry.
 
@@ -216,7 +505,7 @@ def generate_group_rollouts(
     while remaining > 0:
         cur = min(chunk_size, remaining)
         try:
-            with torch.inference_mode():
+            with torch.inference_mode(), grpo_autocast(device):
                 out_ids = model.generate(
                     **prompt_inputs,
                     max_new_tokens=max_new_tokens,
@@ -327,7 +616,7 @@ def build_prompt_inputs(
 def build_grpo_model_and_optimizer(
     config: GrpoConfig,
 ) -> Tuple[Any, Any, torch.optim.Optimizer, Any, Dict[str, Any]]:
-    """Load merged Arm 3 step 1222, attach LM-only GRPO LoRA, and construct AdamW-8bit + cosine LR.
+    """Load merged Arm 3 step 1222, attach GRPO adapters (and optional Arm 4c visual modules), and build AdamW-8bit.
 
     :param config: Frozen GRPO configuration.
     :type config: GrpoConfig
@@ -336,6 +625,7 @@ def build_grpo_model_and_optimizer(
     """
     import bitsandbytes as bnb
     from unsloth import FastVisionModel
+    from unsloth_zoo.peft_utils import get_peft_regex
 
     model, processor = FastVisionModel.from_pretrained(
         config.base_repo,
@@ -350,18 +640,79 @@ def build_grpo_model_and_optimizer(
             f"Arm 3 base revision mismatch: {resolved_rev} != {config.base_revision}"
         )
 
-    model = FastVisionModel.get_peft_model(
-        model,
-        finetune_vision_layers=False,
-        finetune_language_layers=True,
-        finetune_attention_modules=True,
-        finetune_mlp_modules=True,
-        r=config.lora_r,
-        lora_alpha=config.lora_alpha,
-        lora_dropout=0.0,
-        bias="none",
-        random_state=config.seed,
-    )
+    vis_modules: List[str] = []
+    min_unfrozen_block = -1
+    fp32_full_tensors = 0
+
+    if config.has_visual_unfreeze():
+        vis_modules, min_unfrozen_block = collect_visual_modules_to_save(
+            model,
+            unfreeze_merger=config.unfreeze_merger,
+            unfreeze_top_vit_blocks=config.unfreeze_top_vit_blocks,
+        )
+        # Verify selected visual modules are unquantized floating tensors before wrapping.
+        vis_set = set(vis_modules)
+        for mod_name, mod in model.named_modules():
+            idx = mod_name.find("visual.")
+            if idx >= 0 and mod_name[idx:] in vis_set:
+                w = getattr(mod, "weight", None)
+                if w is not None:
+                    assert w.is_floating_point(), f"Visual module {mod_name} is quantized ({w.dtype})"
+
+        lm_regex = get_peft_regex(
+            model,
+            finetune_vision_layers=False,
+            finetune_language_layers=True,
+            finetune_attention_modules=True,
+            finetune_mlp_modules=True,
+        )
+        model = FastVisionModel.get_peft_model(
+            model,
+            target_modules=lm_regex,
+            modules_to_save=vis_modules,
+            finetune_vision_layers=False,
+            finetune_language_layers=True,
+            finetune_attention_modules=True,
+            finetune_mlp_modules=True,
+            r=config.lora_r,
+            lora_alpha=config.lora_alpha,
+            lora_dropout=0.0,
+            bias="none",
+            random_state=config.seed,
+        )
+        # Verify exact step-0 identity on every modules_to_save wrapper vs. frozen Arm 3.
+        for mod_name, trained, orig in iter_full_weight_modules(model):
+            tw, ow = getattr(trained, "weight", None), getattr(orig, "weight", None)
+            if tw is not None and ow is not None:
+                assert torch.allclose(tw.detach().float(), ow.detach().float()), (
+                    f"modules_to_save clone {mod_name} drifted from step-0 Arm 3 identity"
+                )
+        # Train full-weight copies in float32 (bf16 rounds 3e-6 / 5e-6 updates to zero).
+        fp32_full_tensors = cast_full_weights_to_float32(model)
+
+        # Ensure vision hidden states carry requires_grad under gradient checkpointing.
+        def _vision_embeds_require_grad(module: Any, inputs: Any, output: Any) -> Any:
+            if torch.is_grad_enabled() and isinstance(output, torch.Tensor) and not output.requires_grad:
+                output.requires_grad_(True)
+            return output
+
+        patch_embed = next(
+            mod for name, mod in model.named_modules() if name.endswith("visual.patch_embed")
+        )
+        patch_embed.register_forward_hook(_vision_embeds_require_grad)
+    else:
+        model = FastVisionModel.get_peft_model(
+            model,
+            finetune_vision_layers=False,
+            finetune_language_layers=True,
+            finetune_attention_modules=True,
+            finetune_mlp_modules=True,
+            r=config.lora_r,
+            lora_alpha=config.lora_alpha,
+            lora_dropout=0.0,
+            bias="none",
+            random_state=config.seed,
+        )
 
     processor.image_processor = AutoImageProcessor.from_pretrained(
         config.processor_repo,
@@ -369,18 +720,8 @@ def build_grpo_model_and_optimizer(
         max_pixels=config.max_pixels,
     )
 
-    gate_info = verify_lm_only_lora_gate(model)
-    decay_params = [
-        p for n, p in model.named_parameters()
-        if p.requires_grad and not n.endswith(".bias")
-    ]
-    no_decay_params = [
-        p for n, p in model.named_parameters()
-        if p.requires_grad and n.endswith(".bias")
-    ]
-    param_groups = [{"params": decay_params, "weight_decay": config.weight_decay}]
-    if no_decay_params:
-        param_groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    gate_info = verify_grpo_trainable_gate(model, config, min_unfrozen_block=min_unfrozen_block)
+    param_groups = build_grpo_param_groups(model, config, min_unfrozen_block=min_unfrozen_block)
 
     optimizer = bnb.optim.AdamW8bit(param_groups, lr=config.learning_rate)
     total_opt_steps = config.max_steps * config.ppo_epochs
@@ -397,12 +738,17 @@ def build_grpo_model_and_optimizer(
         "lora_r": config.lora_r,
         "lora_alpha": config.lora_alpha,
         "ppo_epochs": config.ppo_epochs,
+        "modules_to_save_count": len(vis_modules),
+        "min_unfrozen_vit_block": min_unfrozen_block,
+        "fp32_full_weight_tensors": fp32_full_tensors,
         **gate_info,
     }
     print(
         f"GRPO model ready: base={config.base_repo}@{config.base_revision[:8]} "
         f"trainable={gate_info['trainable_params'] / 1e6:.2f}M "
-        f"(r={config.lora_r}, alpha={config.lora_alpha}, lr={config.learning_rate:.1e}, "
+        f"(r={config.lora_r}, alpha={config.lora_alpha}, lm_lr={config.learning_rate:.1e}, "
+        f"merger_lr={config.merger_lr:.1e}, vision_lr={config.vision_lr:.1e}, "
+        f"modules_to_save={len(vis_modules)}, min_vit_blk={min_unfrozen_block}, "
         f"kl_beta={config.kl_beta}, ppo_epochs={config.ppo_epochs}, opt_steps={total_opt_steps})",
         flush=True,
     )
@@ -578,6 +924,10 @@ def run_grpo(
         ckpt_dir, saved_step = resume_hit
         sd = load_file(str(ckpt_dir / "adapter_model.safetensors"))
         set_peft_model_state_dict(model, sd)
+        if config.has_visual_unfreeze():
+            cast_full_weights_to_float32(model)
+            dtype_probs = full_weight_dtype_problems(model)
+            assert not dtype_probs, f"Resumed full-weight dtype check failed: {dtype_probs[:4]}"
         optimizer.load_state_dict(torch.load(ckpt_dir / "optimizer.pt", map_location="cpu"))
         scheduler.load_state_dict(torch.load(ckpt_dir / "scheduler.pt", map_location="cpu"))
         saved_state = json.loads((ckpt_dir / "grpo_state.json").read_text(encoding="utf-8"))
@@ -609,6 +959,11 @@ def run_grpo(
             "lora_r": config.lora_r,
             "lora_alpha": config.lora_alpha,
             "learning_rate": config.learning_rate,
+            "merger_lr": config.merger_lr,
+            "vision_lr": config.vision_lr,
+            "unfreeze_merger": config.unfreeze_merger,
+            "unfreeze_top_vit_blocks": config.unfreeze_top_vit_blocks,
+            "min_reward_std": config.min_reward_std,
             "warmup_ratio": config.warmup_ratio,
             "kl_beta": config.kl_beta,
             "clip_eps": config.clip_eps,
@@ -629,7 +984,8 @@ def run_grpo(
         allow_val_change=True,
     )
 
-    # Pre-training reference-policy + LM-only gradient gate on page 0.
+    # Pre-training reference-policy + gradient flow gate on page 0.
+    min_unfrozen_block = int(setup_info.get("min_unfrozen_vit_block", -1))
     gate_row = train_ds[page_stream[0]]
     gate_inputs, gate_prompt_len = build_prompt_inputs(processor, gate_row, device)
     assert gate_inputs["pixel_values"].shape[0] > 20_000, (
@@ -641,7 +997,7 @@ def run_grpo(
     gate_labels[:, :gate_prompt_len] = -100
     gate_attn = torch.ones_like(gate_full_ids)
     model.eval()
-    with torch.no_grad(), model.disable_adapter():
+    with torch.no_grad(), model.disable_adapter(), grpo_autocast(device):
         ref_logits = model(
             input_ids=gate_full_ids,
             attention_mask=gate_attn,
@@ -652,34 +1008,56 @@ def run_grpo(
         ref_lp, gate_mask = sequence_token_logprobs(ref_logits, gate_labels)
         assert torch.isfinite(ref_lp).all(), "Reference logprobs contain non-finite values"
     FastVisionModel.for_training(model)
-    pol_logits = model(
-        input_ids=gate_full_ids,
-        attention_mask=gate_attn,
-        pixel_values=gate_inputs["pixel_values"],
-        image_grid_thw=gate_inputs["image_grid_thw"],
-        use_cache=False,
-    ).logits
-    pol_lp, _ = sequence_token_logprobs(pol_logits, gate_labels)
-    gate_loss, _ = grpo_rollout_loss(
-        pol_lp, pol_lp.detach(), ref_lp, gate_mask, advantage=1.0, kl_beta=config.kl_beta
-    )
+    with grpo_autocast(device):
+        pol_logits = model(
+            input_ids=gate_full_ids,
+            attention_mask=gate_attn,
+            pixel_values=gate_inputs["pixel_values"],
+            image_grid_thw=gate_inputs["image_grid_thw"],
+            use_cache=False,
+        ).logits
+        pol_lp, _ = sequence_token_logprobs(pol_logits, gate_labels)
+        gate_loss, _ = grpo_rollout_loss(
+            pol_lp, pol_lp.detach(), ref_lp, gate_mask, advantage=1.0, kl_beta=config.kl_beta
+        )
     gate_loss.backward()
     lm_grads = [
         p.grad.abs().max().item()
         for n, p in model.named_parameters()
         if p.requires_grad and "lora_B" in n and p.grad is not None
     ]
-    vis_grads = [
+    merger_grads = [
+        p.grad.abs().max().item()
+        for n, p in model.named_parameters()
+        if p.requires_grad and is_merger_param(n) and p.grad is not None
+    ]
+    vit_top_grads = [
+        p.grad.abs().max().item()
+        for n, p in model.named_parameters()
+        if p.requires_grad and is_visual_param(n) and not is_merger_param(n) and p.grad is not None
+    ]
+    frozen_vis_grads = [
         n for n, p in model.named_parameters()
-        if is_visual_param(n) and p.grad is not None and p.grad.abs().max().item() > 0
+        if is_visual_param(n) and not p.requires_grad and p.grad is not None and p.grad.abs().max().item() > 0
     ]
     assert lm_grads and max(lm_grads) > 0, "GRPO grad gate failed: LM LoRA received zero gradients"
-    assert not vis_grads, f"GRPO grad gate failed: vision received gradients ({vis_grads[:3]})"
+    assert not frozen_vis_grads, f"GRPO grad gate failed: frozen vision received grads ({frozen_vis_grads[:3]})"
+    if config.unfreeze_merger:
+        assert merger_grads and max(merger_grads) > 0, "GRPO grad gate failed: unfrozen merger received zero gradients"
+    if config.unfreeze_top_vit_blocks > 0:
+        assert vit_top_grads and max(vit_top_grads) > 0, "GRPO grad gate failed: unfrozen top ViT received zero gradients"
+    if not config.has_visual_unfreeze():
+        assert not merger_grads and not vit_top_grads, "GRPO grad gate failed: unexpected visual gradients"
     model.zero_grad(set_to_none=True)
     del gate_inputs, gate_full_ids, gate_labels, gate_attn, ref_logits, pol_logits, gate_loss
     gc.collect()
     torch.cuda.empty_cache()
-    print(f"GRPO pre-training gate OK: LM max|g|={max(lm_grads):.2e}, vision grads=0", flush=True)
+    print(
+        f"GRPO pre-training gate OK: LM max|g|={max(lm_grads):.2e}, "
+        f"merger max|g|={(max(merger_grads) if merger_grads else 0.0):.2e}, "
+        f"top_vit max|g|={(max(vit_top_grads) if vit_top_grads else 0.0):.2e}, frozen_vis grads=0",
+        flush=True,
+    )
 
     metrics_jsonl = out_dir / "grpo_metrics.jsonl"
     trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -775,7 +1153,7 @@ def run_grpo(
 
                 # Exact frozen Arm 3 reference logprobs (zero extra model in VRAM).
                 model.eval()
-                with torch.no_grad(), model.disable_adapter():
+                with torch.no_grad(), model.disable_adapter(), grpo_autocast(device):
                     ref_logits = model(
                         input_ids=full_ids,
                         attention_mask=full_attn,
@@ -787,24 +1165,25 @@ def run_grpo(
                 del ref_logits
 
                 FastVisionModel.for_training(model)
-                pol_logits = model(
-                    input_ids=full_ids,
-                    attention_mask=full_attn,
-                    pixel_values=prompt_inputs["pixel_values"],
-                    image_grid_thw=prompt_inputs["image_grid_thw"],
-                    use_cache=False,
-                ).logits
-                logp_pol, _ = sequence_token_logprobs(pol_logits, labels)
-                logp_old = logp_pol.detach()
-                r_loss, diag = grpo_rollout_loss(
-                    logp_pol,
-                    logp_old,
-                    logp_ref,
-                    resp_mask,
-                    advantage=adv,
-                    kl_beta=config.kl_beta,
-                    clip_eps=config.clip_eps,
-                )
+                with grpo_autocast(device):
+                    pol_logits = model(
+                        input_ids=full_ids,
+                        attention_mask=full_attn,
+                        pixel_values=prompt_inputs["pixel_values"],
+                        image_grid_thw=prompt_inputs["image_grid_thw"],
+                        use_cache=False,
+                    ).logits
+                    logp_pol, _ = sequence_token_logprobs(pol_logits, labels)
+                    logp_old = logp_pol.detach()
+                    r_loss, diag = grpo_rollout_loss(
+                        logp_pol,
+                        logp_old,
+                        logp_ref,
+                        resp_mask,
+                        advantage=adv,
+                        kl_beta=config.kl_beta,
+                        clip_eps=config.clip_eps,
+                    )
                 (r_loss * loss_scale).backward()
                 epoch0_diags.append(diag)
 
@@ -856,23 +1235,24 @@ def run_grpo(
                     full_attn = torch.ones_like(full_ids)
                     labels = full_ids.clone()
                     labels[:, :p_len] = -100
-                    pol_logits = model(
-                        input_ids=full_ids,
-                        attention_mask=full_attn,
-                        pixel_values=p_pix,
-                        image_grid_thw=p_grid,
-                        use_cache=False,
-                    ).logits
-                    logp_pol, _ = sequence_token_logprobs(pol_logits, labels)
-                    r_loss, diag = grpo_rollout_loss(
-                        logp_pol,
-                        r_rec["logp_old"].to(device),
-                        r_rec["logp_ref"].to(device),
-                        r_rec["resp_mask"].to(device),
-                        advantage=r_rec["adv"],
-                        kl_beta=config.kl_beta,
-                        clip_eps=config.clip_eps,
-                    )
+                    with grpo_autocast(device):
+                        pol_logits = model(
+                            input_ids=full_ids,
+                            attention_mask=full_attn,
+                            pixel_values=p_pix,
+                            image_grid_thw=p_grid,
+                            use_cache=False,
+                        ).logits
+                        logp_pol, _ = sequence_token_logprobs(pol_logits, labels)
+                        r_loss, diag = grpo_rollout_loss(
+                            logp_pol,
+                            r_rec["logp_old"].to(device),
+                            r_rec["logp_ref"].to(device),
+                            r_rec["resp_mask"].to(device),
+                            advantage=r_rec["adv"],
+                            kl_beta=config.kl_beta,
+                            clip_eps=config.clip_eps,
+                        )
                     (r_loss * loss_scale).backward()
                     cur_epoch_diags.append(diag)
                     del pol_logits, logp_pol, full_ids, full_attn, labels, r_ids_dev, r_loss
@@ -913,7 +1293,9 @@ def run_grpo(
         mean_clip_frac = sum(d["clip_frac"] for d in final_epoch_diags) / len(final_epoch_diags)
         mean_ratio = sum(d["mean_ratio"] for d in final_epoch_diags) / len(final_epoch_diags)
         cur_lr = float(optimizer.param_groups[0]["lr"])
+        bucket_lrs = {g["lr_bucket"]: float(g["lr"]) for g in optimizer.param_groups if "lr_bucket" in g}
         lora_b_norm = lora_b_median_norm(model)
+        vis_deltas = full_weight_rel_deltas(model)
         tokens_per_sec = float(step_gen_tokens) / max(step_gen_sec, 1e-6)
 
         payload = {
@@ -932,8 +1314,12 @@ def run_grpo(
             "grpo/clip_frac": mean_clip_frac,
             "grpo/mean_ratio": mean_ratio,
             "grpo/lora_b_median_norm": lora_b_norm,
+            "grpo/merger_rel_delta": vis_deltas["merger_rel_delta"],
+            "grpo/vision_top_rel_delta": vis_deltas["vision_top_rel_delta"],
             "grpo/grad_norm": grad_norm,
             "grpo/lr": cur_lr,
+            "grpo/lr_merger": bucket_lrs.get("merger_full", 0.0),
+            "grpo/lr_vision": bucket_lrs.get("vision_top", 0.0),
             "grpo/optimizer_step": float(optimizer_step),
             "grpo/generated_tokens": float(step_gen_tokens),
             "grpo/tokens_per_sec": tokens_per_sec,
@@ -951,6 +1337,7 @@ def run_grpo(
             f"step {global_step:3d}/{eff_max_steps} (opt {optimizer_step}) | cer={mean_cer:.4f} "
             f"(best={payload['grpo/best_of_g_cer']:.4f}) | rew={mean_rew:.3f} | "
             f"kl={mean_kl:.4f} | clip={mean_clip_frac:.2f} | loraB={lora_b_norm:.3f} | "
+            f"mrgΔ={vis_deltas['merger_rel_delta']:.4f} | vitΔ={vis_deltas['vision_top_rel_delta']:.4f} | "
             f"loops={loop_rate:.2f} | lr={cur_lr:.2e} | {tokens_per_sec:.1f} tok/s | "
             f"{step_sec:.1f}s | vram_peak={peak_alloc_gb:.2f}GB",
             flush=True,
@@ -1009,7 +1396,7 @@ def run_grpo(
         if vram_breached or kl_breached:
             break
 
-    # Final merged 16-bit export (all 351 Arm 3 vision/merger tensors stay bit-identical).
+    # Final merged 16-bit export (syncing trained modules_to_save weights + biases when unfrozen).
     merged_revision: Optional[str] = None
     if global_step >= eff_max_steps and not smoke_only:
         gc.collect()
@@ -1017,11 +1404,23 @@ def run_grpo(
         merged_dir = work_root / f"{config.run_id}_merged_16bit"
         model.save_pretrained_merged(str(merged_dir), processor, save_method="merged_16bit")
         processor.image_processor.save_pretrained(str(merged_dir))
+        if config.has_visual_unfreeze():
+            sync_counts = sync_full_weights_to_merged(model, merged_dir)
+            print(f"merged export synced (modules_to_save): {sync_counts}", flush=True)
         if eff_push:
-            model.push_to_hub_merged(
-                config.merged_repo, processor, save_method="merged_16bit", private=True
+            api = HfApi()
+            api.create_repo(config.merged_repo, repo_type="model", private=True, exist_ok=True)
+            assert api.model_info(config.merged_repo).private, (
+                f"Refusing to upload: {config.merged_repo} is public"
             )
-            merged_revision = HfApi().model_info(config.merged_repo).sha
+            # Upload the verified local folder directly so trained modules_to_save biases are preserved.
+            api.upload_folder(
+                repo_id=config.merged_repo,
+                repo_type="model",
+                folder_path=str(merged_dir),
+                commit_message=f"Merged 16-bit {config.run_id} step {global_step}",
+            )
+            merged_revision = api.model_info(config.merged_repo).sha
             print(f"pushed merged GRPO model: {config.merged_repo}@{merged_revision}", flush=True)
 
     final_state = {
@@ -1077,9 +1476,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--preset",
-        choices=("arm4", "arm4b"),
+        choices=("arm4", "arm4b", "arm4c"),
         default="arm4",
-        help="Named hyperparameter preset ('arm4' micro-dose pilot or 'arm4b' dosed PPO-2 run).",
+        help="Named preset ('arm4' pilot, 'arm4b' LM PPO-2, 'arm4c' multimodal merger+top6-ViT+r64).",
     )
     parser.add_argument(
         "--work-root",

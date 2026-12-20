@@ -15,6 +15,7 @@ from src.finetuning.qwen_hebrew.rocm.grpo.config import (
     ARM3_MERGED_REVISION,
     get_arm4_grpo_config,
     get_arm4b_grpo_config,
+    get_arm4c_grpo_config,
     get_grpo_preset,
 )
 from src.finetuning.qwen_hebrew.rocm.grpo.loss import (
@@ -33,12 +34,19 @@ from src.finetuning.qwen_hebrew.rocm.grpo.rewards import (
 )
 from src.finetuning.qwen_hebrew.rocm.grpo.run_grpo import (
     adaptive_max_new_tokens,
+    build_grpo_param_groups,
+    collect_visual_modules_to_save,
     find_latest_local_grpo_checkpoint,
+    full_weight_rel_deltas,
     generate_group_rollouts,
     lora_b_median_norm,
     parse_args,
     trim_rollout_token_ids,
+    verify_grpo_trainable_gate,
     verify_lm_only_lora_gate,
+)
+from src.finetuning.qwen_hebrew.rocm.vision_ablation.trainer import (
+    cast_full_weights_to_float32,
 )
 
 
@@ -418,3 +426,143 @@ def test_lora_b_median_norm_and_ppo_second_epoch_movement() -> None:
     assert diag1["mean_ratio"] != pytest.approx(1.0, abs=1e-4)
     assert diag1["kl"] > 0.0
     assert math.isfinite(loss1.item())
+
+
+def test_arm4c_multimodal_config_selection_diff_lr_and_disable_adapter_parity() -> None:
+    """Arm 4c must select merger + top-K ViT blocks, apply 3 differential LRs, and keep disable_adapter exact."""
+    cfg = get_arm4c_grpo_config()
+    assert cfg.run_id == "arm4c_grpo_multimodal"
+    assert cfg.lora_r == 64 and cfg.lora_alpha == 64
+    assert cfg.learning_rate == pytest.approx(3e-5)
+    assert cfg.merger_lr == pytest.approx(5e-6)
+    assert cfg.vision_lr == pytest.approx(3e-6)
+    assert cfg.kl_beta == pytest.approx(0.025)
+    assert cfg.max_kl_guard == pytest.approx(0.06)
+    assert cfg.min_reward_std == pytest.approx(0.02)
+    assert cfg.max_steps == 75 and cfg.save_steps == 15
+    assert cfg.unfreeze_merger is True and cfg.unfreeze_top_vit_blocks == 6
+    assert cfg.has_visual_unfreeze() is True
+    assert get_grpo_preset("arm4c") == cfg
+
+    args = parse_args(["--preset", "arm4c"])
+    assert args.preset == "arm4c"
+
+    # Synthetic Qwen3-VL-like hierarchy: patch_embed, 8 ViT blocks (0..7), deepstack_merger_list, merger, LM.
+    class _MiniBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm1 = nn.LayerNorm(4)
+            self.proj = nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.proj(self.norm1(x))
+
+    class _MiniMerger(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.LayerNorm(4)
+            self.linear_fc1 = nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear_fc1(self.norm(x))
+
+    class _MiniQwenVL(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.visual = nn.Module()
+            self.visual.patch_embed = nn.Module()
+            self.visual.patch_embed.proj = nn.Linear(4, 4)
+            self.visual.blocks = nn.ModuleList([_MiniBlock() for _ in range(8)])
+            self.visual.deepstack_merger_list = nn.ModuleList([_MiniMerger()])
+            self.visual.merger = _MiniMerger()
+            self.language_model = nn.ModuleDict({"q_proj": nn.Linear(4, 6)})
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.visual.patch_embed.proj(x)
+            for blk in self.visual.blocks:
+                h = blk(h)
+            h = self.visual.merger(h) + self.visual.deepstack_merger_list[0](h)
+            return self.language_model["q_proj"](h)
+
+    torch.manual_seed(11)
+    base = _MiniQwenVL()
+    x = torch.randn(1, 5, 4)
+    with torch.no_grad():
+        arm3_ref_out = base(x).clone()
+
+    # Unfreeze merger + top 2 ViT blocks (blocks.6 and blocks.7 of 0..7).
+    small_cfg = get_arm4c_grpo_config(unfreeze_top_vit_blocks=2)
+    vis_mods, min_blk = collect_visual_modules_to_save(
+        base,
+        unfreeze_merger=small_cfg.unfreeze_merger,
+        unfreeze_top_vit_blocks=small_cfg.unfreeze_top_vit_blocks,
+    )
+    assert min_blk == 6
+    assert "visual.merger.linear_fc1" in vis_mods
+    assert "visual.deepstack_merger_list.0.linear_fc1" in vis_mods
+    assert "visual.blocks.6.proj" in vis_mods
+    assert "visual.blocks.7.proj" in vis_mods
+    assert not any("patch_embed" in m or "blocks.5" in m or "blocks.0" in m for m in vis_mods)
+
+    peft_m = get_peft_model(
+        base,
+        LoraConfig(
+            r=2,
+            lora_alpha=2,
+            target_modules=r".*language_model\.q_proj",
+            modules_to_save=vis_mods,
+        ),
+    )
+    n_fp32 = cast_full_weights_to_float32(peft_m)
+    assert n_fp32 > 0
+
+    gate = verify_grpo_trainable_gate(peft_m, small_cfg, min_unfrozen_block=min_blk)
+    assert gate["lm_lora_pairs"] == 1
+    assert gate["merger_trainable_tensors"] > 0
+    assert gate["vision_top_trainable_tensors"] > 0
+
+    groups = build_grpo_param_groups(peft_m, small_cfg, min_unfrozen_block=min_blk)
+    assert groups[0]["lr_bucket"] == "lm_lora"
+    lrs_by_bucket = {g["lr_bucket"]: g["lr"] for g in groups}
+    assert lrs_by_bucket == {
+        "lm_lora": pytest.approx(3e-5),
+        "merger_full": pytest.approx(5e-6),
+        "vision_top": pytest.approx(3e-6),
+    }
+    # Biases and LayerNorms must land in no_decay groups with weight_decay == 0.0.
+    no_decay_groups = [g for g in groups if g["group_name"].endswith("_no_decay")]
+    assert no_decay_groups and all(g["weight_decay"] == 0.0 for g in no_decay_groups)
+
+    # Run a GRPO backward + optimizer step and verify gradients + movement + disable_adapter() parity.
+    labels = torch.tensor([[-100, -100, 1, 3, 4]])
+    with torch.no_grad(), peft_m.disable_adapter():
+        lp_ref, mask = sequence_token_logprobs(peft_m(x), labels)
+
+    opt = torch.optim.AdamW(groups)
+    lp_pol, _ = sequence_token_logprobs(peft_m(x), labels)
+    loss, _ = grpo_rollout_loss(lp_pol, lp_pol.detach(), lp_ref, mask, advantage=1.5, kl_beta=0.025)
+    loss.backward()
+
+    # Frozen lower ViT block (blocks.0) and patch_embed must have zero gradients; unfrozen top block & merger nonzero.
+    for n, p in peft_m.named_parameters():
+        if "patch_embed" in n or "blocks.0." in n:
+            assert p.grad is None or p.grad.abs().max().item() == 0.0
+    assert any(p.grad is not None and p.grad.abs().max().item() > 0 for n, p in peft_m.named_parameters() if "merger" in n and p.requires_grad)
+    assert any(p.grad is not None and p.grad.abs().max().item() > 0 for n, p in peft_m.named_parameters() if "blocks.7." in n and p.requires_grad)
+
+    # Boost LR slightly for one synthetic step so movement is clearly measurable.
+    for g in opt.param_groups:
+        g["lr"] = 1e-2
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+
+    deltas = full_weight_rel_deltas(peft_m)
+    assert deltas["merger_rel_delta"] > 0.0
+    assert deltas["vision_top_rel_delta"] > 0.0
+
+    with torch.no_grad():
+        pol_after = peft_m(x)
+        with peft_m.disable_adapter():
+            ref_after = peft_m(x)
+    assert not torch.allclose(pol_after, arm3_ref_out)
+    assert torch.allclose(ref_after, arm3_ref_out, atol=1e-6)
