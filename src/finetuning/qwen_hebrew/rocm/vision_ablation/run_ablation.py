@@ -69,6 +69,7 @@ from src.finetuning.qwen_hebrew.rocm.vision_ablation.config import (
     DatasetProfile,
     VisionMode,
     get_arm_config,
+    get_arm5a_config,
     get_full_union_arm_config,
 )
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.union_dataset import (
@@ -382,66 +383,31 @@ def build_model_and_tokenizer(
     from unsloth_zoo.peft_utils import get_peft_regex
 
     model, tokenizer = FastVisionModel.from_pretrained(
-        CANONICAL_BASE_MODEL,
-        revision=CANONICAL_BASE_REVISION,
+        config.base_model_repo,
+        revision=config.base_model_revision,
         load_in_4bit=True,
         use_gradient_checkpointing="unsloth",
         max_seq_length=CANONICAL_MAX_SEQ,
     )
     resolved_base_rev = getattr(model.config, "_commit_hash", None)
     if resolved_base_rev is not None:
-        assert resolved_base_rev == CANONICAL_BASE_REVISION, (
-            f"Base model revision drifted: {resolved_base_rev} != {CANONICAL_BASE_REVISION}"
+        assert resolved_base_rev == config.base_model_revision, (
+            f"Base model revision drifted: {resolved_base_rev} != {config.base_model_revision}"
         )
-
-    # Download warm-start v2.5a step-1200 adapter weights.
-    warm_local = Path(
-        snapshot_download(
-            CANONICAL_WARM_REPO,
-            revision=CANONICAL_WARM_REVISION,
-            allow_patterns=[
-                "last-checkpoint/adapter_model.safetensors",
-                "last-checkpoint/trainer_state.json",
-            ],
-        )
-    )
-    warm_step = int(
-        json.loads((warm_local / "last-checkpoint" / "trainer_state.json").read_text())["global_step"]
-    )
-    assert warm_step == CANONICAL_WARM_STEP, (
-        f"Warm start step mismatch: {warm_step} != {CANONICAL_WARM_STEP}"
-    )
-    warm_sd = load_file(str(warm_local / "last-checkpoint" / "adapter_model.safetensors"))
-    vis_lora_sd, lang_lora_sd = partition_warm_adapter_state_dict(warm_sd)
 
     setup_info: Dict[str, Any] = {
+        "base_model_repo": config.base_model_repo,
         "resolved_base_revision": resolved_base_rev,
-        "warm_step": warm_step,
+        "use_warm_adapter": config.use_warm_adapter,
+        "warm_step": None,
         "folded_vision_lora_count": 0,
     }
 
-    if config.vision_mode == "full_vision":
-        # Fold v2.5a's 108 vision LoRAs directly into the bf16 base vision tower first.
-        folded = fold_vision_lora_into_base(
-            model,
-            vis_lora_sd,
-            lora_r=config.lora_r,
-            lora_alpha=config.lora_alpha,
-            expected_pairs=108,
+    if config.vision_mode == "lm_highcap_merger":
+        assert not config.use_warm_adapter, (
+            "lm_highcap_merger expects a standalone merged parent (use_warm_adapter=False)"
         )
-        setup_info["folded_vision_lora_count"] = len(folded)
-        setup_info["folded_vision_median_rel_delta"] = float(
-            sorted(folded.values())[len(folded) // 2]
-        )
-        leaf_visual_modules = collect_leaf_visual_module_names(model)
-        # Ensure all visual leaf modules are unquantized bf16/float tensors before wrapping.
-        for mod_name, mod in model.named_modules():
-            if not is_visual_param(f"{mod_name}.weight"):
-                continue
-            w = getattr(mod, "weight", None)
-            if w is not None:
-                assert w.is_floating_point(), f"Visual module {mod_name} is quantized ({w.dtype})"
-
+        merger_modules = resolve_merger_module_names(model)
         lm_regex = get_peft_regex(
             model,
             finetune_vision_layers=False,
@@ -452,7 +418,7 @@ def build_model_and_tokenizer(
         model = FastVisionModel.get_peft_model(
             model,
             target_modules=lm_regex,
-            modules_to_save=leaf_visual_modules,
+            modules_to_save=merger_modules,
             finetune_vision_layers=False,
             finetune_language_layers=True,
             finetune_attention_modules=True,
@@ -463,43 +429,111 @@ def build_model_and_tokenizer(
             bias="none",
             random_state=CANONICAL_ORDER_SEED,
         )
-        load_sd: Dict[str, torch.Tensor] = dict(lang_lora_sd)
-        seeded = seed_modules_to_save_identity(model, load_sd)
-        missing = set_peft_model_state_dict(model, load_sd)
-        setup_info["modules_to_save_count"] = len(leaf_visual_modules)
-        setup_info["seeded_identity_tensors"] = seeded
-        setup_info["unexpected_warm_keys"] = len(getattr(missing, "unexpected_keys", []))
+        setup_info["modules_to_save_count"] = len(merger_modules)
+        setup_info["seeded_identity_tensors"] = 0
+        setup_info["unexpected_warm_keys"] = 0
     else:
-        modules_to_save = (
-            resolve_merger_module_names(model) if config.vision_mode == "merger_full" else None
+        # Download warm-start v2.5a step-1200 adapter weights.
+        warm_local = Path(
+            snapshot_download(
+                CANONICAL_WARM_REPO,
+                revision=CANONICAL_WARM_REVISION,
+                allow_patterns=[
+                    "last-checkpoint/adapter_model.safetensors",
+                    "last-checkpoint/trainer_state.json",
+                ],
+            )
         )
-        base_regex = get_peft_regex(
-            model,
-            finetune_vision_layers=True,
-            finetune_language_layers=True,
-            finetune_attention_modules=True,
-            finetune_mlp_modules=True,
+        warm_step = int(
+            json.loads((warm_local / "last-checkpoint" / "trainer_state.json").read_text())["global_step"]
         )
-        model = FastVisionModel.get_peft_model(
-            model,
-            target_modules=base_regex,
-            modules_to_save=modules_to_save,
-            finetune_vision_layers=True,
-            finetune_language_layers=True,
-            finetune_attention_modules=True,
-            finetune_mlp_modules=True,
-            r=config.lora_r,
-            lora_alpha=config.lora_alpha,
-            lora_dropout=0.0,
-            bias="none",
-            random_state=CANONICAL_ORDER_SEED,
+        assert warm_step == CANONICAL_WARM_STEP, (
+            f"Warm start step mismatch: {warm_step} != {CANONICAL_WARM_STEP}"
         )
-        load_sd = dict(warm_sd)
-        seeded = seed_modules_to_save_identity(model, load_sd)
-        missing = set_peft_model_state_dict(model, load_sd)
-        setup_info["modules_to_save_count"] = len(modules_to_save or [])
-        setup_info["seeded_identity_tensors"] = seeded
-        setup_info["unexpected_warm_keys"] = len(getattr(missing, "unexpected_keys", []))
+        warm_sd = load_file(str(warm_local / "last-checkpoint" / "adapter_model.safetensors"))
+        vis_lora_sd, lang_lora_sd = partition_warm_adapter_state_dict(warm_sd)
+        setup_info["warm_step"] = warm_step
+
+        if config.vision_mode == "full_vision":
+            # Fold v2.5a's 108 vision LoRAs directly into the bf16 base vision tower first.
+            folded = fold_vision_lora_into_base(
+                model,
+                vis_lora_sd,
+                lora_r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                expected_pairs=108,
+            )
+            setup_info["folded_vision_lora_count"] = len(folded)
+            setup_info["folded_vision_median_rel_delta"] = float(
+                sorted(folded.values())[len(folded) // 2]
+            )
+            leaf_visual_modules = collect_leaf_visual_module_names(model)
+            # Ensure all visual leaf modules are unquantized bf16/float tensors before wrapping.
+            for mod_name, mod in model.named_modules():
+                if not is_visual_param(f"{mod_name}.weight"):
+                    continue
+                w = getattr(mod, "weight", None)
+                if w is not None:
+                    assert w.is_floating_point(), f"Visual module {mod_name} is quantized ({w.dtype})"
+
+            lm_regex = get_peft_regex(
+                model,
+                finetune_vision_layers=False,
+                finetune_language_layers=True,
+                finetune_attention_modules=True,
+                finetune_mlp_modules=True,
+            )
+            model = FastVisionModel.get_peft_model(
+                model,
+                target_modules=lm_regex,
+                modules_to_save=leaf_visual_modules,
+                finetune_vision_layers=False,
+                finetune_language_layers=True,
+                finetune_attention_modules=True,
+                finetune_mlp_modules=True,
+                r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                lora_dropout=0.0,
+                bias="none",
+                random_state=CANONICAL_ORDER_SEED,
+            )
+            load_sd: Dict[str, torch.Tensor] = dict(lang_lora_sd)
+            seeded = seed_modules_to_save_identity(model, load_sd)
+            missing = set_peft_model_state_dict(model, load_sd)
+            setup_info["modules_to_save_count"] = len(leaf_visual_modules)
+            setup_info["seeded_identity_tensors"] = seeded
+            setup_info["unexpected_warm_keys"] = len(getattr(missing, "unexpected_keys", []))
+        else:
+            modules_to_save = (
+                resolve_merger_module_names(model) if config.vision_mode == "merger_full" else None
+            )
+            base_regex = get_peft_regex(
+                model,
+                finetune_vision_layers=True,
+                finetune_language_layers=True,
+                finetune_attention_modules=True,
+                finetune_mlp_modules=True,
+            )
+            model = FastVisionModel.get_peft_model(
+                model,
+                target_modules=base_regex,
+                modules_to_save=modules_to_save,
+                finetune_vision_layers=True,
+                finetune_language_layers=True,
+                finetune_attention_modules=True,
+                finetune_mlp_modules=True,
+                r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                lora_dropout=0.0,
+                bias="none",
+                random_state=CANONICAL_ORDER_SEED,
+            )
+            load_sd = dict(warm_sd)
+            seeded = seed_modules_to_save_identity(model, load_sd)
+            missing = set_peft_model_state_dict(model, load_sd)
+            setup_info["modules_to_save_count"] = len(modules_to_save or [])
+            setup_info["seeded_identity_tensors"] = seeded
+            setup_info["unexpected_warm_keys"] = len(getattr(missing, "unexpected_keys", []))
 
     # Verify exact step-0 identity on every modules_to_save wrapper.
     for mod_name, mod in model.named_modules():
@@ -519,16 +553,18 @@ def build_model_and_tokenizer(
     )
     first_block.register_forward_pre_hook(cast_hidden_states_to_autocast_dtype)
 
-    # Guarantee vision forward outputs carry requires_grad under gradient checkpointing.
-    def _vision_embeds_require_grad(module: Any, inputs: Any, output: Any) -> Any:
-        if torch.is_grad_enabled() and isinstance(output, torch.Tensor) and not output.requires_grad:
-            output.requires_grad_(True)
-        return output
+    # Guarantee vision forward outputs carry requires_grad under gradient checkpointing
+    # when ViT blocks themselves have trainable weights (unnecessary when ViT is frozen).
+    if config.vision_mode != "lm_highcap_merger":
+        def _vision_embeds_require_grad(module: Any, inputs: Any, output: Any) -> Any:
+            if torch.is_grad_enabled() and isinstance(output, torch.Tensor) and not output.requires_grad:
+                output.requires_grad_(True)
+            return output
 
-    patch_embed = next(
-        mod for name, mod in model.named_modules() if name.endswith("visual.patch_embed")
-    )
-    patch_embed.register_forward_hook(_vision_embeds_require_grad)
+        patch_embed = next(
+            mod for name, mod in model.named_modules() if name.endswith("visual.patch_embed")
+        )
+        patch_embed.register_forward_hook(_vision_embeds_require_grad)
 
     tokenizer.image_processor = AutoImageProcessor.from_pretrained(
         CANONICAL_PROCESSOR_REPO,
@@ -843,14 +879,15 @@ def run_arm(
         )
 
     gpu_name = torch.cuda.get_device_name(0)
-    if config.dataset_profile == "full_union":
-        assert torch.cuda.device_count() == 1, "Arm 3 requires exactly one visible GPU"
+    is_union_profile = config.dataset_profile in ("full_union", "full_union_clean")
+    if is_union_profile:
+        assert torch.cuda.device_count() == 1, f"{config.arm_id} requires exactly one visible GPU"
         props = torch.cuda.get_device_properties(0)
-        expected_bdf = os.environ.get("ARM3_GPU_PCI_BDF")
+        expected_bdf = os.environ.get("ARM5A_GPU_PCI_BDF") or os.environ.get("ARM3_GPU_PCI_BDF")
         if expected_bdf:
             bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
-            assert bdf == expected_bdf.lower(), f"Arm 3 GPU mismatch: {bdf} != {expected_bdf}"
-            print(f"Arm 3 GPU verified: {gpu_name} at {bdf}", flush=True)
+            assert bdf == expected_bdf.lower(), f"{config.arm_id} GPU mismatch: {bdf} != {expected_bdf}"
+            print(f"{config.arm_id} GPU verified: {gpu_name} at {bdf}", flush=True)
     total_vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
     print(
         f"=== Starting {config.arm_id} (mode={config.vision_mode}, smoke={smoke_only}) ===\n"
@@ -864,8 +901,11 @@ def run_arm(
 
     work_root = work_root.expanduser().resolve()
     work_root.mkdir(parents=True, exist_ok=True)
-    if config.dataset_profile == "full_union":
-        data_dir, train_ds, val_ds, mix = prepare_full_union_dataset(work_root)
+    if is_union_profile:
+        data_dir, train_ds, val_ds, mix = prepare_full_union_dataset(
+            work_root,
+            apply_hygiene=(config.dataset_profile == "full_union_clean"),
+        )
     else:
         data_dir, train_ds, val_ds, mix = prepare_canonical_dataset(work_root)
 
@@ -947,22 +987,33 @@ def run_arm(
         assert order_sha == CANONICAL_ORDER_SHA256, (
             f"Deterministic row order SHA256 drifted: {order_sha} != {CANONICAL_ORDER_SHA256}"
         )
-    else:
+    elif config.dataset_profile == "full_union":
         expected_rows = full_steps * CANONICAL_BATCH_SIZE * CANONICAL_GRAD_ACCUM
         assert len(train_ds) == expected_rows, (
             f"full_union expected {expected_rows} rows for {full_steps} single-pass steps, got {len(train_ds)}"
         )
+    else:
+        expected_steps = len(train_ds) // (CANONICAL_BATCH_SIZE * CANONICAL_GRAD_ACCUM)
+        assert full_steps == expected_steps, (
+            f"full_union_clean expected {expected_steps} single-pass steps for {len(train_ds)} rows, got {full_steps}"
+        )
 
     dataset_repo_id = (
-        "genizah_full_union_v24a_v25a_novel_v1"
-        if config.dataset_profile == "full_union"
-        else CANONICAL_DATASET_REPO
+        "genizah_full_union_clean_v24a_v25a_novel_v1"
+        if config.dataset_profile == "full_union_clean"
+        else (
+            "genizah_full_union_v24a_v25a_novel_v1"
+            if config.dataset_profile == "full_union"
+            else CANONICAL_DATASET_REPO
+        )
     )
     dataset_rev_id = (
-        json_hash(mix.get("sources", []))[:40]
-        if config.dataset_profile == "full_union"
+        json_hash({"sources": mix.get("sources", []), "hygiene": mix.get("train", {}).get("hygiene")})[:40]
+        if is_union_profile
         else CANONICAL_DATASET_REVISION
     )
+    warm_repo_id = CANONICAL_WARM_REPO if config.use_warm_adapter else config.base_model_repo
+    warm_rev_id = CANONICAL_WARM_REVISION if config.use_warm_adapter else config.base_model_revision
 
     plan = build_session_plan(
         order,
@@ -977,11 +1028,13 @@ def run_arm(
         optim="adamw_8bit",
         dataset_repo=dataset_repo_id,
         dataset_revision=dataset_rev_id,
-        warm_repo=CANONICAL_WARM_REPO,
-        warm_revision=CANONICAL_WARM_REVISION,
+        warm_repo=warm_repo_id,
+        warm_revision=warm_rev_id,
     )
     plan["dataset_profile"] = config.dataset_profile
     plan["vision_mode"] = config.vision_mode
+    plan["lora_r"] = config.lora_r
+    plan["lora_alpha"] = config.lora_alpha
     plan["lr_map"] = config.lr_map()
     plan["full_weight_dtype"] = "float32"  # refuses to resume a run with bf16 weights
 
@@ -1011,7 +1064,9 @@ def run_arm(
             "dataset_revision": dataset_rev_id,
             "train_rows": len(train_ds),
             "val_rows": len(val_ds),
-            "warm_ckpt": f"{CANONICAL_WARM_REPO}@{CANONICAL_WARM_REVISION}",
+            "warm_ckpt": f"{warm_repo_id}@{warm_rev_id}",
+            "lora_r": config.lora_r,
+            "lora_alpha": config.lora_alpha,
             "order_sha256": order_sha,
             "gpu": gpu_name,
             "vram_total_gb": round(total_vram_gb, 2),
@@ -1040,7 +1095,7 @@ def run_arm(
         eval_steps=config.eval_steps,
         per_device_eval_batch_size=1,
         save_steps=2 if smoke_only else config.save_steps,
-        save_total_limit=3 if config.dataset_profile == "full_union" else 2,
+        save_total_limit=3 if is_union_profile else 2,
         push_to_hub=not effective_skip_push,
         hub_model_id=config.ckpt_repo,
         hub_strategy="checkpoint",
@@ -1133,8 +1188,10 @@ def run_arm(
         "dataset_revision": dataset_rev_id,
         "train_rows": len(train_ds),
         "val_rows": len(val_ds),
-        "warm_repo": CANONICAL_WARM_REPO,
-        "warm_revision": CANONICAL_WARM_REVISION,
+        "warm_repo": warm_repo_id,
+        "warm_revision": warm_rev_id,
+        "lora_r": config.lora_r,
+        "lora_alpha": config.lora_alpha,
         "order_sha256": order_sha,
         "trainable_tensor_spec_sha256": json_hash(
             [(n, list(p.shape)) for n, p in model.named_parameters() if p.requires_grad]
@@ -1200,7 +1257,7 @@ def run_arm(
         torch.cuda.empty_cache()
 
     peak_alloc_gb = torch.cuda.max_memory_allocated() / 1e9
-    if config.dataset_profile == "full_union" and smoke_only:
+    if is_union_profile and smoke_only:
         assert not vram_guard.breached, "Smoke run exceeded the configured VRAM cap"
         saved = out_dir / "checkpoint-2"
         assert cur_step == 2 and checkpoint_step(str(saved)) == 2, "Smoke checkpoint incomplete"
@@ -1285,15 +1342,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--vision-mode",
-        choices=("lora", "merger_full", "full_vision"),
+        choices=("lora", "merger_full", "full_vision", "lm_highcap_merger"),
         required=True,
-        help="Ablation arm: lora (control), merger_full (Arm 1), or full_vision (Arm 2 / Arm 3).",
+        help="Ablation arm: lora, merger_full (Arm 1), full_vision (Arm 2/3), or lm_highcap_merger (Arm 5A).",
     )
     parser.add_argument(
         "--dataset-profile",
-        choices=("novel_v1", "full_union"),
+        choices=("novel_v1", "full_union", "full_union_clean"),
         default="novel_v1",
-        help="Dataset profile: novel_v1 (2,608 rows / 326 steps) or full_union (9,776 unique rows / 1,222 steps).",
+        help="Dataset profile: novel_v1 (2,608), full_union (9,776), or full_union_clean (9,618).",
     )
     parser.add_argument(
         "--work-root",
@@ -1346,7 +1403,16 @@ def main(argv: Optional[List[str]] = None) -> None:
     args = parse_args(argv)
     mode: VisionMode = args.vision_mode
     profile: DatasetProfile = args.dataset_profile
-    if profile == "full_union":
+    if profile == "full_union_clean":
+        if mode != "lm_highcap_merger":
+            raise ValueError(
+                f"dataset-profile=full_union_clean supports --vision-mode lm_highcap_merger (Arm 5A), got {mode!r}"
+            )
+        config = get_arm5a_config(
+            vram_cap_gb=29.0 if args.vram_cap_gb is None else args.vram_cap_gb,
+            frob_every_steps=args.frob_every_steps,
+        )
+    elif profile == "full_union":
         if mode != "full_vision":
             raise ValueError(
                 f"dataset-profile=full_union currently supports --vision-mode full_vision (Arm 3), got {mode!r}"

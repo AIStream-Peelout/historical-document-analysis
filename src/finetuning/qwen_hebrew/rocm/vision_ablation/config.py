@@ -3,13 +3,17 @@
 from dataclasses import dataclass
 from typing import Dict, Literal, Optional, Tuple
 
-VisionMode = Literal["lora", "merger_full", "full_vision"]
-DatasetProfile = Literal["novel_v1", "full_union"]
+VisionMode = Literal["lora", "merger_full", "full_vision", "lm_highcap_merger"]
+DatasetProfile = Literal["novel_v1", "full_union", "full_union_clean"]
 
 # ── Immutable canonical novel-v1 pins (identical across all ablation arms) ────
 CANONICAL_BASE_MODEL: str = "unsloth/qwen3-vl-8b-instruct-unsloth-bnb-4bit"
 CANONICAL_BASE_REVISION: str = "b5b904c3fcdc7541adf2a2bb219b0ed95288c794"
 CANONICAL_PROCESSOR_REPO: str = "unsloth/Qwen3-VL-8B-Instruct"
+
+# Standalone merged BF16 Arm 3 step 1222 parent for Arm 5A high-capacity LM SFT.
+ARM3_MERGED_REPO: str = "isaacmg/qwen3-vl-8b-hebrew-full-union-arm3-fullvis-rocm"
+ARM3_MERGED_REVISION: str = "4b44cb2a9bbbd3ce648fa20389c0ab5fe7731fbc"
 
 CANONICAL_DATASET_REPO: str = "isaacmg/genizah_novel_v1"
 CANONICAL_DATASET_REVISION: str = "18fa0f8bb7eab4cea899a262de3647fe245ec4a7"
@@ -115,6 +119,9 @@ class AblationArmConfig:
     save_steps: int = 50
     eval_steps: int = 100
     milestones: Tuple[int, ...] = CANONICAL_MILESTONES
+    base_model_repo: str = CANONICAL_BASE_MODEL
+    base_model_revision: str = CANONICAL_BASE_REVISION
+    use_warm_adapter: bool = True
 
     def lr_map(self) -> Dict[str, float]:
         """Return active LR bucket names mapped to their peak learning rates.
@@ -275,4 +282,68 @@ def get_full_union_arm_config(
         save_steps=100,
         eval_steps=100,
         milestones=(400, 800, 1222),
+    )
+
+
+def get_arm5a_config(
+    *,
+    vram_cap_gb: float = 29.0,
+    frob_every_steps: int = 25,
+) -> AblationArmConfig:
+    """Build Arm 5A (high-capacity ``r=128`` LM LoRA + full FP32 merger SFT from Arm 3 step 1222).
+
+    Starts from standalone merged BF16 Arm 3 step 1222 (vision tower already full-union
+    trained and held frozen), unlocks 8x more LM capacity (``r=128, alpha=128`` across all
+    7 LM projections, ~344M params at ``3.0e-5``) plus all 8 cross-modal merger linears
+    (160.5M params in FP32 at ``5.0e-6``), and trains one single pass (1,202 steps) over the
+    hygiene-cleaned 9,618-row full union (``full_union_clean``).
+
+    :param vram_cap_gb: VRAM safety ceiling in GB (default ``29.0`` for headless 32 GB R9700).
+    :type vram_cap_gb: float
+    :param frob_every_steps: Step cadence for relative Frobenius movement telemetry.
+    :type frob_every_steps: int
+    :return: Frozen Arm 5A configuration.
+    :rtype: AblationArmConfig
+    :raises ValueError: If ``vram_cap_gb`` or ``frob_every_steps`` is non-positive.
+    """
+    if vram_cap_gb <= 0:
+        raise ValueError(f"vram_cap_gb must be positive, got {vram_cap_gb}")
+    if frob_every_steps <= 0:
+        raise ValueError(f"frob_every_steps must be positive, got {frob_every_steps}")
+
+    return AblationArmConfig(
+        arm_id="arm5a_highcap_lm_merger_union",
+        vision_mode="lm_highcap_merger",
+        lm_lora_lr=3.0e-5,
+        vision_lora_lr=None,
+        vision_full_lr=None,
+        merger_lr=5.0e-6,
+        weight_decay=CANONICAL_WEIGHT_DECAY,
+        lora_r=128,
+        lora_alpha=128,
+        ckpt_repo="isaacmg/qwen3-vl-8b-hebrew-arm5a-highcap-lm-rocm-ckpt",
+        merged_repo="isaacmg/qwen3-vl-8b-hebrew-arm5a-highcap-lm-rocm",
+        output_dir="outputs_arm5a_highcap_lm_rocm",
+        wandb_run_name="genizah_full_union_clean_rocm_arm5a_highcap_lm_merger",
+        wandb_tags=(
+            "rocm",
+            "r9700",
+            "headless",
+            "arm5a-highcap-lm-sft",
+            "lora-r128",
+            "merger-full",
+            "from-arm3-step1222",
+            "full-union-clean",
+        ),
+        vram_cap_gb=vram_cap_gb,
+        frob_every_steps=frob_every_steps,
+        dataset_profile="full_union_clean",
+        max_steps=1202,
+        warmup_ratio=0.05,
+        save_steps=100,
+        eval_steps=100,
+        milestones=(400, 800, 1202),
+        base_model_repo=ARM3_MERGED_REPO,
+        base_model_revision=ARM3_MERGED_REVISION,
+        use_warm_adapter=False,
     )

@@ -11,6 +11,7 @@ and ``genizah_novel_v1`` into a single-pass, pure-transcription dataset with:
 """
 
 import json
+import re
 import tarfile
 from collections import Counter
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from datasets import Image as HFImage
 from huggingface_hub import snapshot_download
 from torch.utils.data import Dataset as TorchDataset
 
+from src.datasets.evaluations.metrics import dedup_repeated_tail
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.config import (
     CANONICAL_DATASET_REPO,
     CANONICAL_DATASET_REVISION,
@@ -29,6 +31,7 @@ from src.finetuning.qwen_hebrew.rocm.vision_ablation.config import (
 
 META_KEY: bytes = b"images_once"
 SHA_COLUMN: str = "image_sha1"
+_HEB_AR_LETTER_RE = re.compile(r"[\u05D0-\u05EA\u0621-\u064A]")
 
 # Priority order when an image_sha1 appears under multiple transcription tasks.
 # Non-transcription tasks (e.g. layout_qa) are excluded.
@@ -163,6 +166,58 @@ def deduplicate_union_rows(
         "by_task": dict(sorted(Counter(str(r["task"]) for _, r in ordered).items())),
     }
     return ordered, stats
+
+
+def apply_union_hygiene(
+    records: Sequence[Tuple[str, Dict[str, Any]]],
+) -> Tuple[List[Tuple[str, Dict[str, Any]]], Dict[str, int]]:
+    """Apply deterministic pre-flight hygiene filters and repairs to deduplicated union rows.
+
+    Removes three verified target-defect classes while preserving valid short notes/receipts:
+    1. Flattened single-line ``legacy_store_diplomatic`` blobs (all line breaks stripped,
+       ~31.4 ``[...]`` per 1k chars).
+    2. Gap-dominated rows where ``[...]`` markers (>=5) account for more characters than
+       actual Hebrew/Arabic letters.
+    3. Duplicated-tail ground truths repaired in-place via :func:`dedup_repeated_tail`.
+
+    :param records: Deduplicated ``(origin_tag, row_dict)`` entries.
+    :type records: Sequence[Tuple[str, Dict[str, Any]]]
+    :return: Tuple ``(cleaned_records, hygiene_stats)``.
+    :rtype: Tuple[List[Tuple[str, Dict[str, Any]]], Dict[str, int]]
+    """
+    cleaned: List[Tuple[str, Dict[str, Any]]] = []
+    dropped_flat_legacy = 0
+    dropped_gap_dominated = 0
+    repaired_duplicated_tail = 0
+
+    for origin_tag, raw in records:
+        row = dict(raw)
+        ans = str(row.get("answer") or "").strip()
+        if str(row.get("source") or "") == "legacy_store_diplomatic" and "\n" not in ans:
+            dropped_flat_legacy += 1
+            continue
+        n_letters = len(_HEB_AR_LETTER_RE.findall(ans))
+        n_gaps = ans.count("[...]")
+        if n_gaps >= 5 and (n_gaps * 5) > n_letters:
+            dropped_gap_dominated += 1
+            continue
+        if n_letters >= 140:
+            deduped = dedup_repeated_tail(ans, min_letters=60)
+            if len(deduped) < len(ans):
+                row["answer"] = deduped
+                if "target_chars" in row:
+                    row["target_chars"] = len(deduped)
+                repaired_duplicated_tail += 1
+        cleaned.append((origin_tag, row))
+
+    stats: Dict[str, int] = {
+        "input_rows": len(records),
+        "kept_rows": len(cleaned),
+        "dropped_flat_legacy": dropped_flat_legacy,
+        "dropped_gap_dominated": dropped_gap_dominated,
+        "repaired_duplicated_tail": repaired_duplicated_tail,
+    }
+    return cleaned, stats
 
 
 class UnionImagesOnceDataset(TorchDataset):
@@ -300,6 +355,7 @@ def prepare_full_union_dataset(
     work_root: Path,
     *,
     sources: Sequence[DatasetSourceSpec] = CANONICAL_UNION_SOURCES,
+    apply_hygiene: bool = False,
 ) -> Tuple[Path, UnionImagesOnceDataset, UnionImagesOnceDataset, Dict[str, Any]]:
     """Download, unpack, deduplicate, and verify the full multi-domain transcription union.
 
@@ -307,6 +363,8 @@ def prepare_full_union_dataset(
     :type work_root: Path
     :param sources: Pinned dataset sources to combine (defaults to ``CANONICAL_UNION_SOURCES``).
     :type sources: Sequence[DatasetSourceSpec]
+    :param apply_hygiene: When ``True``, apply :func:`apply_union_hygiene` to training rows.
+    :type apply_hygiene: bool
     :return: Tuple ``(work_root, train_ds, val_ds, union_summary_dict)``.
     :rtype: Tuple[Path, UnionImagesOnceDataset, UnionImagesOnceDataset, Dict[str, Any]]
     """
@@ -330,13 +388,22 @@ def prepare_full_union_dataset(
     train_records, train_stats = deduplicate_union_rows(
         train_inputs, forbidden_shas=all_val_shas
     )
+    hygiene_stats: Optional[Dict[str, int]] = None
+    if apply_hygiene:
+        train_records, hygiene_stats = apply_union_hygiene(train_records)
+        train_stats["hygiene"] = hygiene_stats
+        train_stats["unique_rows"] = len(train_records)
     val_records, val_stats = deduplicate_union_rows(val_inputs, forbidden_shas=None)
 
     train_ds = UnionImagesOnceDataset(train_records, images_dirs, check_files=True)
     val_ds = UnionImagesOnceDataset(val_records, images_dirs, check_files=True)
 
     summary: Dict[str, Any] = {
-        "name": "genizah_full_union_transcription_v1",
+        "name": (
+            "genizah_full_union_transcription_clean_v1"
+            if apply_hygiene
+            else "genizah_full_union_transcription_v1"
+        ),
         "sources": [
             {"tag": s.tag, "repo_id": s.repo_id, "revision": s.revision, "priority": s.priority}
             for s in sources
@@ -346,8 +413,9 @@ def prepare_full_union_dataset(
         "all_val_shas_excluded": len(all_val_shas),
     }
     print(
-        f"full union OK: train={len(train_ds)} val={len(val_ds)} "
-        f"origins={train_stats['by_origin']} tasks={train_stats['by_task']}",
+        f"full union OK (hygiene={apply_hygiene}): train={len(train_ds)} val={len(val_ds)} "
+        f"origins={train_stats['by_origin']} tasks={train_stats['by_task']}"
+        + (f" hygiene={hygiene_stats}" if hygiene_stats else ""),
         flush=True,
     )
     return work_root, train_ds, val_ds, summary

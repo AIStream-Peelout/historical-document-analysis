@@ -251,6 +251,12 @@ def verify_creation_gate(
             f"merger_full expected {expected_merger_modules} merger full weights, got {len(merger_full)}"
         )
         assert not vis_full, f"merger_full must keep non-merger vision in LoRA, got {len(vis_full)}"
+    elif config.vision_mode == "lm_highcap_merger":
+        assert not vis_lora, f"lm_highcap_merger must have 0 vision LoRAs, got {len(vis_lora)}"
+        assert len(merger_full) == expected_merger_modules, (
+            f"lm_highcap_merger expected {expected_merger_modules} merger full weights, got {len(merger_full)}"
+        )
+        assert not vis_full, f"lm_highcap_merger must keep non-merger ViT frozen, got {len(vis_full)}"
     elif config.vision_mode == "full_vision":
         assert not vis_lora, f"full_vision must have 0 vision LoRAs, got {len(vis_lora)}"
         assert len(merger_full) >= expected_merger_modules, (
@@ -354,6 +360,13 @@ def verify_grad_flow_gate(
             f"Grad gate failed: merger active={len(merger_g)}/{expected_merger_modules}"
         )
         summary["merger_full_min"] = float(min(merger_g))
+    elif config.vision_mode == "lm_highcap_merger":
+        assert not vis_lora_g, "Grad gate failed: vision LoRA received gradients in lm_highcap_merger mode"
+        assert not vis_full_g, "Grad gate failed: non-merger ViT received gradients in lm_highcap_merger mode"
+        assert len(merger_g) == expected_merger_modules and min(merger_g) > 0, (
+            f"Grad gate failed: merger active={len(merger_g)}/{expected_merger_modules}"
+        )
+        summary["merger_full_min"] = float(min(merger_g))
     elif config.vision_mode == "full_vision":
         assert len(merger_g) >= expected_merger_modules and min(merger_g) > 0, (
             f"Grad gate failed: merger active={len(merger_g)}/{expected_merger_modules}"
@@ -393,6 +406,11 @@ def verify_shipped_movement_gate(
     :rtype: Dict[str, int]
     :raises AssertionError: If expected modules never moved from their step-0 weights.
     """
+    lm_lora_nz = [
+        n for n, p in model.named_parameters()
+        if not is_visual_param(n) and "lora_B" in n
+        and p.detach().abs().max().item() > 0
+    ]
     vis_lora_nz = [
         n for n, p in model.named_parameters()
         if is_visual_param(n) and not is_merger_param(n) and "lora_B" in n
@@ -420,7 +438,14 @@ def verify_shipped_movement_gate(
         assert len(vis_lora_nz) == expected_vision_lora_pairs, (
             f"Shipped gate failed: vision lora_B nonzero {len(vis_lora_nz)}/{expected_vision_lora_pairs}"
         )
-    if config.vision_mode == "merger_full":
+    if config.vision_mode == "lm_highcap_merger":
+        assert lm_lora_nz, "Shipped gate failed: LM lora_B has zero moved tensors"
+        assert not vis_lora_nz, f"Shipped gate failed: unexpected vision lora_B moved ({len(vis_lora_nz)})"
+        assert moved_merger == expected_merger_modules, (
+            f"Shipped gate failed: merger moved {moved_merger}/{expected_merger_modules}"
+        )
+        assert moved_vision == 0, f"Shipped gate failed: frozen ViT moved ({moved_vision})"
+    elif config.vision_mode == "merger_full":
         assert moved_merger == expected_merger_modules, (
             f"Shipped gate failed: merger moved {moved_merger}/{expected_merger_modules}"
         )
@@ -433,6 +458,7 @@ def verify_shipped_movement_gate(
         )
 
     return {
+        "lm_lora_nonzero": len(lm_lora_nz),
         "vision_lora_nonzero": len(vis_lora_nz),
         "merger_full_moved": moved_merger,
         "vision_full_moved": moved_vision,

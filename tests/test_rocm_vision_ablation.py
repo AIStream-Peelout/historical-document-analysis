@@ -12,16 +12,20 @@ from torch import nn
 from transformers import Trainer, TrainingArguments, get_cosine_schedule_with_warmup
 
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.config import (
+    ARM3_MERGED_REPO,
+    ARM3_MERGED_REVISION,
     CANONICAL_ORDER_SEED,
     CANONICAL_ORDER_SHA256,
     MERGER_MODULE_SUFFIXES,
     get_arm_config,
+    get_arm5a_config,
     get_full_union_arm_config,
 )
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.run_ablation import parse_args
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.union_dataset import (
     DatasetSourceSpec,
     UnionImagesOnceDataset,
+    apply_union_hygiene,
     deduplicate_union_rows,
 )
 from src.finetuning.qwen_hebrew.rocm.vision_ablation.param_groups import (
@@ -570,4 +574,100 @@ def test_deduplicate_union_rows_priority_leakage_and_lazy_dataset(tmp_path: Path
     item0 = ds[0]
     assert item0["image"].size == (16, 16)
     assert item0["answer"] in {"new v25a text", "full ktiv page", "novel page"}
+
+
+def test_arm5a_config_cli_and_union_hygiene() -> None:
+    """Arm 5A config, CLI parsing, and deterministic union hygiene rules must behave exactly as specified."""
+    arm5a = get_arm5a_config()
+    assert arm5a.arm_id == "arm5a_highcap_lm_merger_union"
+    assert arm5a.vision_mode == "lm_highcap_merger"
+    assert arm5a.dataset_profile == "full_union_clean"
+    assert arm5a.base_model_repo == ARM3_MERGED_REPO
+    assert arm5a.base_model_revision == ARM3_MERGED_REVISION
+    assert arm5a.use_warm_adapter is False
+    assert arm5a.lora_r == 128
+    assert arm5a.lora_alpha == 128
+    assert arm5a.max_steps == 1202
+    assert arm5a.lr_map() == {"lm_lora": 3.0e-5, "merger_full": 5.0e-6}
+    assert arm5a.vram_cap_gb == 29.0
+
+    parsed = parse_args([
+        "--vision-mode", "lm_highcap_merger",
+        "--dataset-profile", "full_union_clean",
+        "--smoke-only",
+    ])
+    assert parsed.vision_mode == "lm_highcap_merger"
+    assert parsed.dataset_profile == "full_union_clean"
+    assert parsed.smoke_only is True
+
+    # Hygiene rules: drop 1-line legacy_store_diplomatic, drop gap-dominated, repair duplicated tail, keep valid short.
+    dup_block = "אבגדהוזחטיכלמנסעפצקרשתאבגדהוזחטיכלמנסעפצקרשתאבגדהוזחטיכלמנסעפצקרשתאבגדהוזחטיכלמנסעפצקרשת"
+    records = [
+        ("novel_v1", {"image_sha1": "s1", "source": "legacy_store_diplomatic", "answer": "שורה אחת ארוכה ללא שורות", "target_chars": 24}),
+        ("novel_v1", {"image_sha1": "s2", "source": "legacy_store_diplomatic", "answer": "שורה א\nשורה ב\nשורה ג", "target_chars": 20}),
+        ("v25a", {"image_sha1": "s3", "source": "pgp_edition_pages", "answer": "[...] א [...] ב [...] ג [...] ד [...] ה [...]", "target_chars": 45}),
+        ("novel_v1", {"image_sha1": "s4", "source": "pgp_edition", "answer": dup_block + "\n" + dup_block, "target_chars": len(dup_block) * 2 + 1}),
+        ("v25a", {"image_sha1": "s5", "source": "arabic_genizah", "answer": "بسم الله الرحمن الرحيم\nدفعت إلى قزمان قيراطين", "target_chars": 45}),
+    ]
+    cleaned, stats = apply_union_hygiene(records)
+    assert stats == {
+        "input_rows": 5,
+        "kept_rows": 3,
+        "dropped_flat_legacy": 1,
+        "dropped_gap_dominated": 1,
+        "repaired_duplicated_tail": 1,
+    }
+    by_sha = {r["image_sha1"]: r for _, r in cleaned}
+    assert set(by_sha) == {"s2", "s4", "s5"}
+    assert by_sha["s4"]["answer"] == dup_block
+    assert by_sha["s4"]["target_chars"] == len(dup_block)
+
+
+def test_arm5a_lm_highcap_merger_gates_and_param_groups() -> None:
+    """lm_highcap_merger must train LM LoRA + 8 FP32 mergers while keeping all ViT blocks frozen."""
+    cfg = get_arm5a_config()
+    assert classify_lr_bucket("base_model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight", cfg.vision_mode) == "lm_lora"
+    assert classify_lr_bucket("base_model.model.visual.merger.linear_fc1.modules_to_save.default.weight", cfg.vision_mode) == "merger_full"
+    with pytest.raises(ValueError):
+        classify_lr_bucket("base_model.model.visual.blocks.0.attn.qkv.lora_A.weight", cfg.vision_mode)
+    with pytest.raises(ValueError):
+        classify_lr_bucket("base_model.model.visual.blocks.26.attn.qkv.weight", cfg.vision_mode)
+
+    # Mini end-to-end PEFT wrap, creation gate, grad flow gate (without patch_embed hook), and shipped movement gate.
+    base = _MiniQwen3VL(dim=8)
+    merger_mods = resolve_merger_module_names(base)
+    peft_cfg = LoraConfig(
+        r=4,
+        lora_alpha=4,
+        target_modules=r"language_model\.(q_proj|v_proj)$",
+        modules_to_save=merger_mods,
+    )
+    model = get_peft_model(base, peft_cfg)
+    counts = verify_creation_gate(model, cfg)
+    assert counts["lm_lora"] == 2
+    assert counts["merger_full"] == 8
+    assert counts["vision_lora"] == 0
+    assert counts["vision_full"] == 0
+
+    groups = build_optimizer_param_groups(model.named_parameters(), cfg)
+    buckets = {g["lr_bucket"] for g in groups}
+    assert buckets == {"lm_lora", "merger_full"}
+    assert groups[0]["lr_bucket"] == "lm_lora" and groups[0]["lr"] == pytest.approx(3.0e-5)
+
+    # Forward + backward with frozen ViT must still populate nonzero grads on both LM LoRA and all 8 mergers.
+    x = torch.randn(2, 1, 1, 2, 2)
+    loss = model(x).pow(2).mean()
+    loss.backward()
+    grad_summary = verify_grad_flow_gate(model, cfg)
+    assert grad_summary["lm_lora_max"] > 0
+    assert grad_summary["merger_full_min"] > 0
+
+    opt = torch.optim.AdamW(groups)
+    opt.step()
+    shipped = verify_shipped_movement_gate(model, cfg)
+    assert shipped["lm_lora_nonzero"] > 0
+    assert shipped["merger_full_moved"] == 8
+    assert shipped["vision_lora_nonzero"] == 0
+    assert shipped["vision_full_moved"] == 0
+
 

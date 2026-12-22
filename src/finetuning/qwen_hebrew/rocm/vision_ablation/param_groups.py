@@ -92,8 +92,10 @@ def classify_lr_bucket(name: str, vision_mode: str) -> str:
         return "merger_full"
 
     if is_lora:
-        if vision_mode == "full_vision":
-            raise ValueError(f"Vision LoRA parameter should not exist in full_vision mode: {name}")
+        if vision_mode in ("full_vision", "lm_highcap_merger"):
+            raise ValueError(
+                f"Vision LoRA parameter should not exist in {vision_mode} mode: {name}"
+            )
         return "vision_lora"
 
     if vision_mode != "full_vision":
