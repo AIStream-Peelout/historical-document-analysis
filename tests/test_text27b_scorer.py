@@ -514,3 +514,97 @@ def test_canon_type_alias_and_renamed_type() -> None:
         m = S.canon_diff_metrics(json.dumps(pred, ensure_ascii=False), gold)
         assert m["typed"]["f1"] == 1.0 and m["by_type"]["orthographic_or_minor"]["tp"] == 1, label
     assert S.CANON_SCORER_VERSION.startswith("canon_v2")
+
+
+# ------------------------------------------------------------------------------ scorer v3 additions
+def test_year_hits_and_date_in_text() -> None:
+    """Deterministic year parser detects Seleucid words, gematria AM, and Hijri dates."""
+    from src.finetuning.text27b import eval_metrics as em
+
+    sel_text = "נכתב בחדש תשרי שנת אלף ושלש מאות וששים לשטרות בפסטאט"
+    hits = em.year_hits(sel_text)
+    assert any(h.era == "SEL" and h.value == 1360 for h in hits)
+    found, hit = em.date_stated_in_source(sel_text, {"lo": 1048, "hi": 1049})
+    assert found and hit is not None and hit.value == 1360
+
+    am_text = "שנת דתתמ ליצירה"
+    found_am, hit_am = em.date_stated_in_source(am_text, {"lo": 1079, "hi": 1080})
+    assert found_am and hit_am is not None and hit_am.era == "AM"
+
+    found_none, _ = em.date_stated_in_source("שלום רב מאלכסנדריה", {"lo": 1050, "hi": 1050})
+    assert not found_none
+
+
+def test_tolerant_grounding_yishaq_eli_and_converted_year() -> None:
+    """Tolerant pass re-admits Yiṣḥaq, short name Eli, Fustat/Misr, and converted Seleucid years."""
+    src = "כתאב מן יצחק בן עלי מן מצר בשנת אלף ושלש מאות וששים לשטרות"
+    pg = S.people_grounding(["Yiṣḥaq b. Eli", "Zakkur Barhun"], src)
+    assert pg["n"] == 2 and pg["grounded_tolerant"] == 1
+    assert pg["ungrounded_tolerant"] == ["Zakkur Barhun"]
+
+    sp = S.specifics_split(
+        "Letter from Yiṣḥaq and Eli in Fustat in 1048 CE regarding Qwertzan.",
+        src,
+        "Letter from Yiṣḥaq in Fustat.",
+    )
+    assert sp["unsupported_tolerant"] == 1
+    assert sp["in_neither_tolerant"] == 1
+    assert sp["unsupported_tolerant_list"] == ["qwertzan"]
+    assert sp["grounded_tolerant"] >= 3
+    assert "1048" in sp["matched_spans"]
+
+
+def test_number_agreement_and_aggregation() -> None:
+    """Number extraction strips line markers, handles English words and commas, and filters < 3."""
+    from src.finetuning.text27b import eval_metrics as em
+
+    ref = "(1–2) He paid 1,048 dinars, twenty-five dirhams, and two loaves in line [9] and 50 mithqals."
+    hyp = "He paid 1048 dinars, 25 dirhams, and 99 mithqals."
+    na = em.number_agreement(hyp, ref)
+    assert (na["tp"], na["n_ref"], na["n_hyp"]) == (2, 3, 3)
+    assert na["recall"] == pytest.approx(2 / 3) and na["precision"] == pytest.approx(2 / 3)
+    agg = em.aggregate_number_agreement([{"numbers": na}, {"numbers": em.number_agreement("10", "10")}], min_ref_nums=3)
+    assert agg["docs"] == 1 and agg["recall"] == pytest.approx(2 / 3) and agg["all_n_ref"] == 4
+
+
+def test_date_metrics_in_text_and_wrong_split() -> None:
+    """Catalogue date metrics separate right, wrong, and abstained on stated-in-text documents."""
+    src = "בשנת אלף ושלש מאות וששים לשטרות"
+    ref = {"doc_date_standard": "1048/1049", "inferred_date_standard": ""}
+    right = S.date_metrics({"date_year_ce": 1048}, ref, source=src)
+    wrong = S.date_metrics({"date_year_ce": 1120}, ref, source=src)
+    abstain = S.date_metrics({}, ref, source=src)
+    assert right["date_in_text"] and right["date_ok2"] and not right["date_wrong"]
+    assert wrong["date_in_text"] and wrong["date_wrong"] and not wrong["date_ok2"]
+    assert abstain["date_in_text"] and abstain["date_abstained"] and not abstain["date_wrong"]
+
+
+def test_rebased_bars_preserves_stock_anchor(tmp_path: Path) -> None:
+    """Passing --base for contrasts does not mislabel a non-stock system as stock when qwen3.8-27b is present.
+
+    :param tmp_path: Pytest temporary directory.
+    """
+    p = write_probe_fixture(tmp_path)
+    # Rename stock -> qwen3.8-27b to match real probe naming
+    (p.probe_dir / "outputs" / "stock.jsonl").rename(p.probe_dir / "outputs" / "qwen3.8-27b.jsonl")
+    # Update system label inside file
+    qpath = p.probe_dir / "outputs" / "qwen3.8-27b.jsonl"
+    rows = [dict(json.loads(ln), system="qwen3.8-27b") for ln in qpath.read_text(encoding="utf-8").splitlines() if ln]
+    qpath.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+    s = S.rescore(paths=p, base_system="frontier", n_boot=30)
+    assert s["base_system"] == "frontier"
+    assert s["bar_base_system"] == "qwen3.8-27b"
+    assert s["bars_rebased"][0]["base_system"] == "qwen3.8-27b"
+    cells = {(c["system"], c["sample_set"]): c for c in s["clean"]["translation"]}
+    assert s["bars_rebased"][0]["bar_v2"] == pytest.approx(cells[("qwen3.8-27b", "S1_ja_en")]["corpus_chrfpp"] + 5.0)
+
+
+def test_paired_bootstrap_for_catalogue_and_relations() -> None:
+    """Paired bootstrap returns intervals for catalogue, numbers, and relations."""
+    gold = [{"subject": "THIS_DOCUMENT", "predicate": "origin", "object": "Fustat"}]
+    ra = [S.relations_prf(gold, gold) for _ in range(10)]
+    rb = [S.relations_prf([], gold) for _ in range(10)]
+    rc = S.relations_contrasts(ra, rb, n_boot=100, seed=1)
+    assert rc["f1"]["delta"] == pytest.approx(1.0) and rc["f1"]["excludes_0"]
+

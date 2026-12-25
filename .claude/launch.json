@@ -24,6 +24,15 @@
         "/Volumes/home/studio_offload/datasets/pgp_qa_v1"
       ],
       "port": 8766
+    },
+    {
+      "name": "error-check",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "logs/next_round/ja_ar_v1/screen_20261125/error_check/server.py",
+        "8767"
+      ],
+      "port": 8767
     }
   ]
 }

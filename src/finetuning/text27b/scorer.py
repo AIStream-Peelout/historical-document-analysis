@@ -76,13 +76,14 @@ import pandas as pd
 from rapidfuzz import fuzz
 from sacrebleu.metrics import BLEU, CHRF
 
+from src.finetuning.text27b import eval_metrics as em
 from src.finetuning.text27b import paths as _paths
 from src.finetuning.text27b import rows as _rows
 from src.finetuning.text27b import textnorm as tn
 
 LOG = logging.getLogger(__name__)
 
-SCORER_VERSION = "score_v2-20261022"
+SCORER_VERSION = "score_v3-20261218"
 #: Prompt version of the stored 2026-10-18 probe outputs.
 PROBE_PROMPT_VERSION = "probe-v1-20261018"
 #: Judge version of the 2026-10-18 cache (read only; v2 makes no judge calls).
@@ -266,6 +267,7 @@ def translation_metrics(hyp_raw: Optional[str], ref_raw: str, target: str,
     lines = hyp.split("\n") if hyp else []
     st = segment_stats([hyp], [ref])[0]
     st_v1 = st if (hyp_v1 == hyp and ref_v1 == ref) else segment_stats([hyp_v1], [ref_v1])[0]
+    nums = em.number_agreement(hyp_raw, ref_raw)
     return {
         "chrfpp": _score_from_stats(CHRFPP, st),
         "chrfpp_v1": _score_from_stats(CHRFPP, st_v1),
@@ -281,6 +283,7 @@ def translation_metrics(hyp_raw: Optional[str], ref_raw: str, target: str,
         "source_names": tn.has_source_names(hyp_raw or ""),
         "meta_lines_loose": sum(1 for ln in lines if META_LOOSE.match(ln)),
         "meta_lines_strict": sum(1 for ln in lines if META_STRICT.match(ln)),
+        "numbers": nums,
         "_hyp": hyp, "_ref": ref, "_hyp_v1": hyp_v1, "_ref_v1": ref_v1, "_st": st, "_st_v1": st_v1,
     }
 
@@ -612,16 +615,18 @@ def reference_date(ref: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def date_metrics(pred: Dict[str, Any], ref: Dict[str, Any]) -> Dict[str, Any]:
+def date_metrics(pred: Dict[str, Any], ref: Dict[str, Any], source: str = "") -> Dict[str, Any]:
     """Date correctness of one catalogue record (probe-schema prediction).
 
     The prediction is the midpoint of ``date_year_ce`` .. ``date_year_ce_max``; the error is its
-    distance to the reference interval (0 inside it).
+    distance to the reference interval (0 inside it). When ``source`` is provided, also checks
+    whether a year expression matching the reference interval is stated in the input text.
 
     :param pred: Normalised prediction (:func:`normalise_catalogue`).
     :param ref: Reference dict.
-    :returns: Reference interval, predicted point, error and ``date_ok2`` / ``date_ok10`` /
-        ``date_abstained``.
+    :param source: Optional input document text for the stated-in-text check.
+    :returns: Reference interval, predicted point, error, ``date_ok2`` / ``date_ok10`` /
+        ``date_wrong`` / ``date_abstained``, and ``date_in_text`` / ``date_source_snippet``.
     """
     rd = reference_date(ref)
     y0, y1 = _as_int(pred.get("date_year_ce")), _as_int(pred.get("date_year_ce_max"))
@@ -635,6 +640,10 @@ def date_metrics(pred: Dict[str, Any], ref: Dict[str, Any]) -> Dict[str, Any]:
     out["date_ok2"] = out["date_err"] is not None and out["date_err"] <= 2
     out["date_ok10"] = out["date_err"] is not None and out["date_err"] <= 10
     out["date_abstained"] = point is None
+    out["date_wrong"] = (rd is not None) and (point is not None) and (not out["date_ok2"])
+    in_text, hit = em.date_stated_in_source(source, rd) if source else (False, None)
+    out["date_in_text"] = in_text
+    out["date_source_snippet"] = hit.snippet if hit else None
     return out
 
 
@@ -940,17 +949,43 @@ def name_grounded(name: str, idx: SourceIndex) -> bool:
 
 
 def people_grounding(names: Sequence[str], source: str) -> Dict[str, Any]:
-    """Grounded share of predicted people names in the input text.
+    """Grounded share of predicted people names in the input text (strict v2 and tolerant v3).
 
     :param names: Predicted names.
     :param source: Input text.
-    :returns: ``{"n", "grounded", "share", "ungrounded"}`` (share None without names).
+    :returns: ``{"n", "grounded", "share", "ungrounded", "grounded_tolerant", "share_tolerant",
+        "ungrounded_tolerant", "matched_spans"}`` (shares None without names).
     """
     idx = SourceIndex.of(source)
-    flags = [(n, name_grounded(n, idx)) for n in names if n and str(n).strip()]
-    g = sum(1 for _, ok in flags if ok)
-    return {"n": len(flags), "grounded": g, "share": (g / len(flags)) if flags else None,
-            "ungrounded": [n for n, ok in flags if not ok][:12]}
+    tol = em.TolerantSource(source)
+    strict_flags: List[Tuple[str, bool]] = []
+    tol_flags: List[Tuple[str, bool]] = []
+    spans: Dict[str, str] = {}
+    for n in names:
+        if not n or not str(n).strip():
+            continue
+        ok_strict = name_grounded(n, idx)
+        strict_flags.append((n, ok_strict))
+        if ok_strict:
+            tol_flags.append((n, True))
+        else:
+            sup = tol.person_supported(n)
+            tol_flags.append((n, sup is not None))
+            if sup is not None:
+                spans[n] = sup[1]
+    g = sum(1 for _, ok in strict_flags if ok)
+    gt = sum(1 for _, ok in tol_flags if ok)
+    n_tot = len(strict_flags)
+    return {
+        "n": n_tot,
+        "grounded": g,
+        "share": (g / n_tot) if n_tot else None,
+        "ungrounded": [n for n, ok in strict_flags if not ok][:12],
+        "grounded_tolerant": gt,
+        "share_tolerant": (gt / n_tot) if n_tot else None,
+        "ungrounded_tolerant": [n for n, ok in tol_flags if not ok][:12],
+        "matched_spans": spans,
+    }
 
 
 def specifics_split(text: str, source: str, reference: str = "",
@@ -958,22 +993,21 @@ def specifics_split(text: str, source: str, reference: str = "",
     """Specifics (names, years) of a generated text split by where they are supported.
 
     Candidates come from :func:`textnorm.entity_candidates` minus calendar / language vocabulary
-    (:func:`is_generic`); each is ``grounded`` (in the input, :func:`token_found` per token, at least
-    half of the tokens), ``in_ref_only`` (not in the input but in the reference, e.g. the PGP
-    description) or ``in_neither``. Deterministic proxy of the 10-18 judge's "unsupported
-    specifics": it cannot see derived facts (a CE year converted from a Seleucid date, a translated
-    epithet), so it counts more than the judge did.
+    (:func:`is_generic`). Reports both the strict v2 split (``grounded``, ``in_ref_only``,
+    ``in_neither``) and the tolerant v3 split (``grounded_tolerant``, ``unsupported_tolerant``,
+    ``in_ref_only_tolerant``, ``in_neither_tolerant``) which handles transliteration variants
+    (``Yiṣḥaq``), short names (``Eli``), biblical/place aliases, month names, and converted CE years.
 
     :param text: Generated prose (summary, description, commentary).
     :param source: Input text the system saw (plus any context block).
     :param reference: Reference text (PGP description / gold summary); '' to skip the split.
     :param scholar_names: Folded scholar surnames (bibliographic names are not specifics).
-    :returns: ``{"n_cand", "generic_skipped", "grounded", "in_ref_only", "in_neither", "grounded_share",
-        "in_neither_list"}``; ``grounded_share`` is 1.0 without candidates.
+    :returns: Dict with strict and tolerant counts, shares, lists, and tolerant matched spans.
     """
     raw = sorted(tn.entity_candidates(text or "", scholar_names))
     cands = [c for c in raw if not is_generic(c)]
     sidx, ridx = SourceIndex.of(source), SourceIndex.of(reference)
+    tol = em.TolerantSource(source)
 
     def supported(cand: str, idx: SourceIndex) -> bool:
         """At least half of a candidate's tokens found in a source.
@@ -988,16 +1022,51 @@ def specifics_split(text: str, source: str, reference: str = "",
         return sum(1 for t in toks if token_found(t, idx)) * 2 >= len(toks)
 
     g, r, neither = 0, 0, []
+    gt = 0
+    rt = 0
+    unsup_t: List[str] = []
+    neither_t: List[str] = []
+    tol_reasons: Counter = Counter()
+    tol_spans: Dict[str, str] = {}
     for c in cands:
         if supported(c, sidx):
             g += 1
-        elif reference and supported(c, ridx):
-            r += 1
+            gt += 1
         else:
-            neither.append(c)
+            if reference and supported(c, ridx):
+                r += 1
+            else:
+                neither.append(c)
+            tsup = tol.support(c)
+            if tsup is not None:
+                gt += 1
+                tol_reasons[tsup[0]] += 1
+                tol_spans[c] = tsup[1]
+            else:
+                unsup_t.append(c)
+                if reference and (candidate_grounded(c, ridx) or any(token_found(t, ridx) for t in c.split())):
+                    rt += 1
+                else:
+                    neither_t.append(c)
     n = len(cands)
-    return {"n_cand": n, "generic_skipped": len(raw) - n, "grounded": g, "in_ref_only": r,
-            "in_neither": len(neither), "grounded_share": (g / n) if n else 1.0, "in_neither_list": neither[:12]}
+    return {
+        "n_cand": n,
+        "generic_skipped": len(raw) - n,
+        "grounded": g,
+        "in_ref_only": r,
+        "in_neither": len(neither),
+        "grounded_share": (g / n) if n else 1.0,
+        "in_neither_list": neither[:12],
+        "grounded_tolerant": gt,
+        "unsupported_tolerant": len(unsup_t),
+        "in_ref_only_tolerant": rt,
+        "in_neither_tolerant": len(neither_t),
+        "grounded_share_tolerant": (gt / n) if n else 1.0,
+        "unsupported_tolerant_list": unsup_t[:12],
+        "in_neither_tolerant_list": neither_t[:12],
+        "tolerant_reasons": dict(tol_reasons),
+        "matched_spans": tol_spans,
+    }
 
 
 def catalogue_metrics(pred_obj: Optional[Dict[str, Any]], ref: Dict[str, Any], source: str = "",
@@ -1020,7 +1089,7 @@ def catalogue_metrics(pred_obj: Optional[Dict[str, Any]], ref: Dict[str, Any], s
     pred_type = pred.get("document_type")
     out: Dict[str, Any] = {"parse_ok": pred_obj is not None, "ref_type": ref_type, "pred_type": pred_type,
                            "type_ok": (pred_type == ref_type) if ref_type else (pred_type in (None, "Unknown"))}
-    out.update(date_metrics(pred, ref))
+    out.update(date_metrics(pred, ref, source=source))
     dt = pred.get("date_text")
     out["pred_date_text"] = dt if (dt and str(dt).strip().lower() not in {"null", "none"}) else None
     ref_origin, ref_dest = ref.get("origin") or "", ref.get("destination") or ""
@@ -1470,6 +1539,9 @@ def aggregate_catalogue_cell(rs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """
     withref = [r for r in rs if r["ref_date"] is not None]
     noref = [r for r in rs if r["ref_date"] is None]
+    doc_ref = [r for r in withref if r["ref_date"]["source"] == "doc"]
+    inf_ref = [r for r in withref if r["ref_date"]["source"] == "inferred"]
+    intext_ref = [r for r in withref if r.get("date_in_text")]
 
     def recall(field: str) -> Dict[str, Any]:
         """Micro recall of one people-recall field.
@@ -1492,14 +1564,25 @@ def aggregate_catalogue_cell(rs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     pg = [r["people_grounding"] for r in rs if r.get("people_grounding")]
     sp = [r["summary_specifics"] for r in rs if r.get("summary_specifics")]
     people_fields = sorted({k for r in rs for k in r if k.startswith("people_") and k not in ("people_grounding",)})
+    pg_n = sum(g["n"] for g in pg)
     cell: Dict[str, Any] = {
         "n": len(rs), "json_ok": _rate(rs, "parse_ok"), "json_strict": _rate(rs, "json_strict"),
         "type_acc": _rate(rs, "type_ok"), "date_n_ref": len(withref),
-        "date_n_ref_doc": sum(1 for r in withref if r["ref_date"]["source"] == "doc"),
+        "date_n_ref_doc": len(doc_ref),
+        "date_n_ref_inferred": len(inf_ref),
+        "date_n_in_text": len(intext_ref),
         "date_acc2": _rate(withref, "date_ok2"), "date_acc10": _rate(withref, "date_ok10"),
-        "date_acc2_doc": _rate([r for r in withref if r["ref_date"]["source"] == "doc"], "date_ok2"),
-        "date_acc2_inferred": _rate([r for r in withref if r["ref_date"]["source"] == "inferred"], "date_ok2"),
+        "date_wrong_with_ref": _rate(withref, "date_wrong"),
         "date_abstain_with_ref": _rate(withref, "date_abstained"),
+        "date_acc2_doc": _rate(doc_ref, "date_ok2"),
+        "date_wrong_doc": _rate(doc_ref, "date_wrong"),
+        "date_abstain_doc": _rate(doc_ref, "date_abstained"),
+        "date_acc2_inferred": _rate(inf_ref, "date_ok2"),
+        "date_wrong_inferred": _rate(inf_ref, "date_wrong"),
+        "date_abstain_inferred": _rate(inf_ref, "date_abstained"),
+        "date_acc2_in_text": _rate(intext_ref, "date_ok2"),
+        "date_wrong_in_text": _rate(intext_ref, "date_wrong"),
+        "date_abstain_in_text": _rate(intext_ref, "date_abstained"),
         "date_n_noref": len(noref),
         "dated_without_ref": mean((0.0 if r["date_abstained"] else 1.0) for r in noref),
         "origin": places("origin_outcome"), "destination": places("destination_outcome"),
@@ -1509,13 +1592,21 @@ def aggregate_catalogue_cell(rs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                                     / sum(r["mentioned_places_n"] for r in rs))
         if sum(r["mentioned_places_n"] for r in rs) else None,
         "pred_people_per_doc": mean(len(r["pred_people"]) for r in rs),
-        "people_grounded_n": sum(g["n"] for g in pg),
-        "people_grounded_share": (sum(g["grounded"] for g in pg) / sum(g["n"] for g in pg))
-        if sum(g["n"] for g in pg) else None,
+        "people_grounded_n": pg_n,
+        "people_grounded_share": (sum(g["grounded"] for g in pg) / pg_n) if pg_n else None,
+        "people_grounded_tolerant_share": (sum(g.get("grounded_tolerant", g["grounded"]) for g in pg) / pg_n)
+        if pg_n else None,
         "specifics_per_summary": mean(s["n_cand"] for s in sp),
         "summary_grounded_share": mean(s["grounded_share"] for s in sp),
+        "summary_grounded_tolerant_share": mean(s.get("grounded_share_tolerant", s["grounded_share"]) for s in sp),
+        "supported_specifics_tolerant_per_summary": mean(s.get("grounded_tolerant", s["grounded"]) for s in sp),
+        "unsupported_tolerant_per_summary": mean(
+            s.get("unsupported_tolerant", s["in_ref_only"] + s["in_neither"]) for s in sp
+        ),
         "in_ref_only_per_summary": mean(s["in_ref_only"] for s in sp),
         "in_neither_per_summary": mean(s["in_neither"] for s in sp),
+        "in_ref_only_tolerant_per_summary": mean(s.get("in_ref_only_tolerant", s["in_ref_only"]) for s in sp),
+        "in_neither_tolerant_per_summary": mean(s.get("in_neither_tolerant", s["in_neither"]) for s in sp),
         "scrub_rows": sum(1 for r in rs if r.get("source_names")),
     }
     for f in people_fields:
@@ -1547,12 +1638,17 @@ def aggregate_translation_cell(rs: Sequence[Dict[str, Any]], n_boot: int = N_BOO
     chrf = CHRF_PLAIN.corpus_score(hyps, [refs]).score if rs else None
     bleu = BLEU_CORPUS.corpus_score(hyps, [refs]).score if rs else None
     ratios = [r["len_ratio"] for r in rs if r["len_ratio"] is not None]
+    nums = em.aggregate_number_agreement(rs)
     return {
         "n": len(rs), "corpus_chrfpp": ci["score"], "ci_lo": ci["lo"], "ci_hi": ci["hi"],
         "corpus_chrfpp_v1": v1, "corpus_chrf": chrf, "corpus_bleu": bleu,
         "doc_chrfpp_mean": mean(r["chrfpp"] for r in rs),
         "doc_chrfpp_median": float(statistics.median([r["chrfpp"] for r in rs])) if rs else None,
         "len_ratio_median": float(statistics.median(ratios)) if ratios else None,
+        "numbers": nums,
+        "number_docs": nums["docs"],
+        "number_recall": nums["recall"],
+        "number_precision": nums["precision"],
         **{k: sum(1 for r in rs if r.get(k)) for k in ("empty", "wrong_script", "len_gt2", "len_lt05",
                                                         "repetition", "copy_through", "degenerate", "source_names")},
         "degenerate_rate": _rate(rs, "degenerate"),
@@ -1593,6 +1689,11 @@ def aggregate_scored(scored: Sequence[Dict[str, Any]], keys: Sequence[str] = ("f
             cell.update({"n": len(rs), "doc_chrfpp_mean": mean(r["chrfpp"] for r in rs),
                          "degenerate": sum(1 for r in rs if r["degenerate"]), "scrub_rows": sum(1 for r in rs if r["source_names"]),
                          "grounded_share": mean(s["grounded_share"] for s in sp),
+                         "grounded_share_tolerant": mean(s.get("grounded_share_tolerant", s["grounded_share"]) for s in sp),
+                         "supported_tolerant_per_doc": mean(s.get("grounded_tolerant", s["grounded"]) for s in sp),
+                         "unsupported_tolerant_per_doc": mean(
+                             s.get("unsupported_tolerant", s["in_ref_only"] + s["in_neither"]) for s in sp
+                         ),
                          "in_ref_only_per_doc": mean(s["in_ref_only"] for s in sp),
                          "in_neither_per_doc": mean(s["in_neither"] for s in sp)})
         out.append(cell)
@@ -1848,6 +1949,139 @@ def kept_rows(rows: Sequence[Dict[str, Any]], ignore: Iterable[str] = ()) -> Lis
     return [r for r in rows if not (set(r.get("exclusion_reasons") or []) - ig)]
 
 
+def number_contrasts(rows: Sequence[Dict[str, Any]], base: str, n_boot: int = N_BOOT,
+                     seed: int = SEED, min_ref_nums: int = 3) -> List[Dict[str, Any]]:
+    """Paired document-level bootstrap of number recall and precision vs ``base`` per (sample set, condition).
+
+    :param rows: Scored translation rows carrying ``numbers``.
+    :param base: Base system label.
+    :param n_boot: Bootstrap resamples.
+    :param seed: RNG seed.
+    :param min_ref_nums: Minimum reference numbers required for a document to enter the contrast.
+    :returns: List of contrast dicts with ``metric`` in ``("number_recall", "number_precision")``.
+    """
+    out: List[Dict[str, Any]] = []
+    cells = sorted({(r["sample_set"], r["condition"]) for r in rows})
+    systems = sorted({r["system"] for r in rows} - {base})
+    for sset, cond in cells:
+        b = _by_doc(rows, base, sset, cond)
+        for system in systems:
+            a = _by_doc(rows, system, sset, cond)
+            docs = sorted(
+                d for d in (set(a) & set(b))
+                if (a[d].get("numbers") or {}).get("n_ref", 0) >= min_ref_nums
+            )
+            if not docs:
+                continue
+            ra, rb = [a[d]["numbers"] for d in docs], [b[d]["numbers"] for d in docs]
+            pb_rec = em.paired_bootstrap_ratio(
+                [x["tp"] for x in ra], [x["n_ref"] for x in ra],
+                [x["tp"] for x in rb], [x["n_ref"] for x in rb],
+                n_boot=n_boot, seed=seed,
+            )
+            pb_prec = em.paired_bootstrap_ratio(
+                [x["tp"] for x in ra], [x["n_hyp"] for x in ra],
+                [x["tp"] for x in rb], [x["n_hyp"] for x in rb],
+                n_boot=n_boot, seed=seed,
+            )
+            out.append({"system": system, "base": base, "sample_set": sset, "condition": cond,
+                        "metric": "number_recall", **pb_rec})
+            out.append({"system": system, "base": base, "sample_set": sset, "condition": cond,
+                        "metric": "number_precision", **pb_prec})
+    return out
+
+
+def catalogue_contrasts(rows: Sequence[Dict[str, Any]], base: str, n_boot: int = N_BOOT,
+                        seed: int = SEED) -> List[Dict[str, Any]]:
+    """Paired document-level bootstrap of catalogue and date metrics vs ``base`` per (sample set, condition).
+
+    :param rows: Scored catalogue rows.
+    :param base: Base system label.
+    :param n_boot: Bootstrap resamples.
+    :param seed: RNG seed.
+    :returns: List of contrast dicts per metric.
+    """
+    out: List[Dict[str, Any]] = []
+    cells = sorted({(r["sample_set"], r["condition"]) for r in rows})
+    systems = sorted({r["system"] for r in rows} - {base})
+
+    def _pair_spec(r: Dict[str, Any], metric: str) -> Tuple[float, float]:
+        """Extract per-document (numerator, denominator) for one catalogue metric."""
+        if metric == "type_acc":
+            return (1.0 if r.get("type_ok") else 0.0), 1.0
+        if metric == "date_acc2":
+            return (1.0 if r.get("date_ok2") else 0.0), (1.0 if r.get("ref_date") is not None else 0.0)
+        if metric == "date_acc2_in_text":
+            ok = r.get("ref_date") is not None and bool(r.get("date_in_text"))
+            return (1.0 if (ok and r.get("date_ok2")) else 0.0), (1.0 if ok else 0.0)
+        if metric == "people_grounded_tolerant":
+            pg = r.get("people_grounding") or {}
+            return float(pg.get("grounded_tolerant", pg.get("grounded", 0))), float(pg.get("n", 0))
+        if metric == "people_recall_dict":
+            pd_ = r.get("people_dict") or {}
+            return float(pd_.get("n_found", 0)), float(pd_.get("n_ref", 0))
+        if metric == "people_recall_judge":
+            pj = r.get("people_judge") or {}
+            return float(pj.get("n_found", 0)), float(pj.get("n_ref", 0))
+        sp = r.get("summary_specifics")
+        if not sp:
+            return 0.0, 0.0
+        if metric == "unsupported_tolerant_per_summary":
+            return float(sp.get("unsupported_tolerant", sp["in_ref_only"] + sp["in_neither"])), 1.0
+        return float(sp.get("grounded_tolerant", sp["grounded"])), 1.0
+
+    metrics = (
+        "type_acc", "date_acc2", "date_acc2_in_text", "people_grounded_tolerant",
+        "people_recall_dict", "people_recall_judge",
+        "unsupported_tolerant_per_summary", "supported_tolerant_per_summary",
+    )
+    for sset, cond in cells:
+        b = _by_doc(rows, base, sset, cond)
+        for system in systems:
+            a = _by_doc(rows, system, sset, cond)
+            docs = sorted(set(a) & set(b), key=lambda p: int(p) if p.isdigit() else p)
+            if not docs:
+                continue
+            ra, rb = [a[d] for d in docs], [b[d] for d in docs]
+            for metric_name in metrics:
+                na, da = zip(*(_pair_spec(r, metric_name) for r in ra))
+                nb, db = zip(*(_pair_spec(r, metric_name) for r in rb))
+                pb = em.paired_bootstrap_ratio(na, da, nb, db, n_boot=n_boot, seed=seed)
+                if pb["delta"] is not None:
+                    out.append({"system": system, "base": base, "sample_set": sset, "condition": cond,
+                                "metric": metric_name, **pb})
+    return out
+
+
+def relations_contrasts(rows_a: Sequence[Dict[str, Any]], rows_b: Sequence[Dict[str, Any]],
+                        n_boot: int = N_BOOT, seed: int = SEED) -> Dict[str, Dict[str, Any]]:
+    """Paired document-level bootstrap of micro precision, recall, and F1 on aligned relation rows.
+
+    :param rows_a: Scored relation rows of system A.
+    :param rows_b: Scored relation rows of system B on the same documents in the same order.
+    :param n_boot: Bootstrap resamples.
+    :param seed: RNG seed.
+    :returns: ``{"precision": ..., "recall": ..., "f1": ...}`` bootstrap dicts.
+    """
+    return {
+        "precision": em.paired_bootstrap_ratio(
+            [r["tp"] for r in rows_a], [r["tp"] + r["fp"] for r in rows_a],
+            [r["tp"] for r in rows_b], [r["tp"] + r["fp"] for r in rows_b],
+            n_boot=n_boot, seed=seed,
+        ),
+        "recall": em.paired_bootstrap_ratio(
+            [r["tp"] for r in rows_a], [r["tp"] + r["fn"] for r in rows_a],
+            [r["tp"] for r in rows_b], [r["tp"] + r["fn"] for r in rows_b],
+            n_boot=n_boot, seed=seed,
+        ),
+        "f1": em.paired_bootstrap_ratio(
+            [2 * r["tp"] for r in rows_a], [2 * r["tp"] + r["fp"] + r["fn"] for r in rows_a],
+            [2 * r["tp"] for r in rows_b], [2 * r["tp"] + r["fp"] + r["fn"] for r in rows_b],
+            n_boot=n_boot, seed=seed,
+        ),
+    }
+
+
 def summarise_probe(trans: Sequence[Dict[str, Any]], cat: Sequence[Dict[str, Any]], base: str,
                     n_boot: int = N_BOOT, seed: int = SEED) -> Dict[str, Any]:
     """All aggregate tables of a set of scored probe rows.
@@ -1857,7 +2091,8 @@ def summarise_probe(trans: Sequence[Dict[str, Any]], cat: Sequence[Dict[str, Any
     :param base: Base system for the paired system contrasts.
     :param n_boot: Bootstrap resamples.
     :param seed: RNG seed.
-    :returns: ``{"translation", "catalogue", "system_contrasts", "condition_contrasts"}``.
+    :returns: ``{"translation", "catalogue", "system_contrasts", "condition_contrasts",
+        "number_contrasts", "catalogue_contrasts"}``.
     """
     tgroups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
     for r in trans:
@@ -1865,13 +2100,17 @@ def summarise_probe(trans: Sequence[Dict[str, Any]], cat: Sequence[Dict[str, Any
     cgroups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
     for r in cat:
         cgroups[(r["system"], r["sample_set"], r["condition"])].append(r)
+    has_base_t = any(r["system"] == base for r in trans)
+    has_base_c = any(r["system"] == base for r in cat)
     return {
         "translation": [{"system": s, "sample_set": ss, "condition": c, **aggregate_translation_cell(rs, n_boot, seed)}
                         for (s, ss, c), rs in sorted(tgroups.items())],
         "catalogue": [{"system": s, "sample_set": ss, "condition": c, **aggregate_catalogue_cell(rs)}
                       for (s, ss, c), rs in sorted(cgroups.items())],
-        "system_contrasts": system_contrasts(trans, base, n_boot, seed) if any(r["system"] == base for r in trans) else [],
+        "system_contrasts": system_contrasts(trans, base, n_boot, seed) if has_base_t else [],
         "condition_contrasts": condition_contrasts(trans, n_boot, seed),
+        "number_contrasts": number_contrasts(trans, base, n_boot, seed) if has_base_t else [],
+        "catalogue_contrasts": catalogue_contrasts(cat, base, n_boot, seed) if has_base_c else [],
     }
 
 
@@ -1887,18 +2126,22 @@ T27A_OFFSET_BARS: List[Tuple[str, str, str, float]] = [
 
 
 def rebased_bars(translation: Sequence[Dict[str, Any]], base: str) -> List[Dict[str, Any]]:
-    """The §5 t27a offset bars re-based on the stock system's v2 corpus chrF++ (clean subset).
+    """The §5 t27a offset bars re-based on ``base``'s v2/v3 corpus chrF++ (clean subset).
+
+    Records ``base_system`` explicitly so downstream reports never mislabel a fine-tuned model's
+    score as a stock bar.
 
     :param translation: Translation cells (``summary["translation"]``).
-    :param base: Stock system label.
-    :returns: One dict per bar: label, stock v1 and v2 scores, the v2 bar.
+    :param base: Stock/baseline system label.
+    :returns: One dict per bar: label, ``base_system``, base v1 and v2 scores, and the rebased bar.
     """
     out = []
     for label, sset, cond, off in T27A_OFFSET_BARS:
         c = next((x for x in translation if x["system"] == base and x["sample_set"] == sset and x["condition"] == cond), None)
         if c is None:
             continue
-        out.append({"bar": label, "sample_set": sset, "condition": cond, "offset": off,
+        out.append({"bar": label, "base_system": base, "sample_set": sset, "condition": cond, "offset": off,
+                    "base_v1_recomputed": c["corpus_chrfpp_v1"], "base_v2": c["corpus_chrfpp"],
                     "stock_v1_recomputed": c["corpus_chrfpp_v1"], "stock_v2": c["corpus_chrfpp"],
                     "bar_v2": c["corpus_chrfpp"] + off, "n": c["n"]})
     return out
@@ -1967,9 +2210,10 @@ def write_baselines(summary: Dict[str, Any], path: Path, v1_clean: Optional[Dict
                      _fmt(v1_cells.get(key)), _fmt(c["corpus_chrfpp_v1"]), f"**{_fmt(c['corpus_chrfpp'])}**",
                      f"{_fmt(c['ci_lo'])} – {_fmt(c['ci_hi'])}",
                      _fmt(c["corpus_chrfpp"] - c["corpus_chrfpp_v1"]) if c["corpus_chrfpp_v1"] is not None else "-",
-                     _fmt(c["doc_chrfpp_mean"]), _fmt(c["len_ratio_median"], 2)])
+                     _fmt(c["doc_chrfpp_mean"]), _fmt(c["len_ratio_median"], 2),
+                     f"{_fmt(c.get('number_recall'), 0, True)} / {_fmt(c.get('number_precision'), 0, True)} ({c.get('number_docs', 0)})"])
     md.append(_table(["set", "cond", "system", "n", "v1 (on file)", "v1 recomputed", "v2", "95 % CI", "v2 − v1",
-                      "doc mean", "len ratio"], body))
+                      "doc mean", "len ratio", "num R/P (≥3 docs)"], body))
     md += ["", "## Failure counters, clean subset", "",
            "empty / wrong script / repetition loop / copy-through (≥ 50 % of output tokens copied from the "
            "source) / length ratio > 2 / < 0.5; degenerate = empty ∪ wrong script ∪ repetition ∪ copy-through "
@@ -1986,36 +2230,52 @@ def write_baselines(summary: Dict[str, Any], path: Path, v1_clean: Optional[Dict
                      [[c["sample_set"], c["condition"], c["system"], str(c["n"]), _fmt(c["a"]), _fmt(c["b"]),
                        _fmt(c["delta"]), f"{_fmt(c['lo'])} – {_fmt(c['hi'])}", "✓" if c["excludes_0"] else ""]
                       for c in clean["system_contrasts"]]))
+    if clean.get("number_contrasts"):
+        md += ["", f"## Paired number-agreement contrasts against `{base}` (≥3 ref numbers, clean subset)", ""]
+        md.append(_table(["set", "cond", "system", "metric", "n", "system", "base", "Δ", "95 % CI", ""],
+                         [[c["sample_set"], c["condition"], c["system"], c["metric"], str(c["n"]),
+                           _fmt(c["a"], 1, True), _fmt(c["b"], 1, True), _fmt(c["delta"], 1, True),
+                           f"{_fmt(c['lo'], 1, True)} – {_fmt(c['hi'], 1, True)}", "✓" if c["excludes_0"] else ""]
+                          for c in clean["number_contrasts"]]))
     md += ["", "## Paired condition contrasts (same system, same documents, clean subset)", ""]
     md.append(_table(["system", "contrast", "n", "a", "b", "Δ", "95 % CI", ""],
                      [[c["system"], c["contrast"], str(c["n"]), _fmt(c["a"]), _fmt(c["b"]), _fmt(c["delta"]),
                        f"{_fmt(c['lo'])} – {_fmt(c['hi'])}", "✓" if c["excludes_0"] else ""]
                       for c in clean["condition_contrasts"]]))
-    md += ["", "## t27a offset bars re-based on the v2 stock scores", "",
-           "Plan §5 states the bars as offsets from the stock 27B (S1 ≥ +5 → 42.4, S3 ≥ +5 → 32.0 under v1). "
-           "Under v2 the same offsets apply to the v2 stock scores below; compare fine-tunes under v2 only.", ""]
-    md.append(_table(["bar", "n", "stock v1 (recomputed)", "stock v2", "bar under v2"],
-                     [[b["bar"], str(b["n"]), _fmt(b["stock_v1_recomputed"]), _fmt(b["stock_v2"]), _fmt(b["bar_v2"])]
+    bar_base = summary.get("bar_base_system") or base
+    md += ["", f"## t27a offset bars re-based on `{bar_base}`", "",
+           f"Plan §5 states the bars as offsets from the stock 27B. Anchored here to `{bar_base}`.", ""]
+    md.append(_table(["bar", "n", f"{bar_base} v1 (recomputed)", f"{bar_base} v2", "bar"],
+                     [[b["bar"], str(b["n"]), _fmt(b.get("base_v1_recomputed", b["stock_v1_recomputed"])),
+                       _fmt(b.get("base_v2", b["stock_v2"])), _fmt(b["bar_v2"])]
                       for b in summary.get("bars_rebased", [])]))
     md += ["", "## Catalogue, clean subset (C1 edition, C2 read)", "",
-           "JSON ok = parseable (lenient); strict = the raw answer is exactly one JSON object. People recall: "
-           "`dict` = PGP people.csv names found in the description; `judge` = names the 10-18 judge extracted "
-           "from the description (cache, read only). Grounded = predicted people names supported by the input "
-           "text (deterministic: ≥ half of the name's significant tokens found, by folded form or consonant "
-           "skeleton). Specifics per summary: entity candidates of the predicted summary, in the input / "
-           "only in the PGP description / in neither.", ""]
-    md.append(_table(["set", "system", "n", "JSON ok", "strict", "type", "date ±2 (n ref)", "±10",
-                      "dated w/o ref", "people dict", "people judge", "grounded", "places", "in-ref-only/summ",
-                      "in-neither/summ"],
+           "JSON ok = parseable (lenient); strict = raw answer is one JSON object. Dates report ±2 accuracy "
+           "on all dated references and on documents whose year is stated in the input text (`in-text ±2 / wrong`). "
+           "Grounding and summary specifics report tolerant v3 metrics (handling transliteration variants like Yiṣḥaq, "
+           "short names like Eli, aliases, and converted calendar years) alongside strict v2.", ""]
+    md.append(_table(["set", "system", "n", "JSON ok", "type", "date ±2 (n)", "in-text ±2 / wrong (n)",
+                      "people dict", "people judge", "grounded (tol/strict)", "places",
+                      "supp/summ (tol)", "unsupp/summ (tol)", "in-neither (tol/strict)"],
                      [[c["sample_set"], c["system"], str(c["n"]), _fmt(c["json_ok"], 0, True),
-                       _fmt(c["json_strict"], 0, True), _fmt(c["type_acc"], 0, True),
-                       f"{_fmt(c['date_acc2'], 0, True)} ({c['date_n_ref']})", _fmt(c["date_acc10"], 0, True),
-                       _fmt(c["dated_without_ref"], 0, True),
+                       _fmt(c["type_acc"], 0, True),
+                       f"{_fmt(c['date_acc2'], 0, True)} ({c['date_n_ref']})",
+                       f"{_fmt(c.get('date_acc2_in_text'), 0, True)} / {_fmt(c.get('date_wrong_in_text'), 0, True)} ({c.get('date_n_in_text', 0)})",
                        _fmt((c.get("people_dict") or {}).get("recall"), 0, True),
                        _fmt((c.get("people_judge") or {}).get("recall"), 0, True),
-                       _fmt(c["people_grounded_share"], 0, True), _fmt(c["mentioned_places_recall"], 0, True),
-                       _fmt(c["in_ref_only_per_summary"], 2), _fmt(c["in_neither_per_summary"], 2)]
+                       f"{_fmt(c.get('people_grounded_tolerant_share'), 0, True)} / {_fmt(c['people_grounded_share'], 0, True)}",
+                       _fmt(c["mentioned_places_recall"], 0, True),
+                       _fmt(c.get("supported_specifics_tolerant_per_summary"), 2),
+                       _fmt(c.get("unsupported_tolerant_per_summary"), 2),
+                       f"{_fmt(c.get('in_neither_tolerant_per_summary'), 2)} / {_fmt(c['in_neither_per_summary'], 2)}"]
                       for c in clean["catalogue"]]))
+    if clean.get("catalogue_contrasts"):
+        md += ["", f"## Paired catalogue contrasts against `{base}` (clean subset)", ""]
+        md.append(_table(["set", "system", "metric", "n", "system", "base", "Δ", "95 % CI", ""],
+                         [[c["sample_set"], c["system"], c["metric"], str(c["n"]),
+                           _fmt(c["a"], 3), _fmt(c["b"], 3), _fmt(c["delta"], 3),
+                           f"{_fmt(c['lo'], 3)} – {_fmt(c['hi'], 3)}", "✓" if c["excludes_0"] else ""]
+                          for c in clean["catalogue_contrasts"]]))
     full = {(c["system"], c["sample_set"], c["condition"]): c for c in summary["full"]["translation"]}
     md += ["", "## Full sets (no exclusions), corpus chrF++ v2", ""]
     md.append(_table(["set", "cond", "system", "n", "v1 recomputed", "v2", "95 % CI"],
@@ -2044,8 +2304,8 @@ def rescore(paths: Optional[_paths.Paths] = None, outputs_dir: Optional[Path] = 
             extra_dirs: Optional[Sequence[Path]] = None, exclusions: Optional[Path] = None,
             pairs: Optional[Path] = None, samples: Optional[Path] = None, out_dir: Optional[Path] = None,
             baselines_md: Optional[Path] = None, systems: str = "all", base_system: str = "qwen3.8-27b",
-            n_boot: int = N_BOOT, seed: int = SEED) -> Dict[str, Any]:
-    """Re-score every stored probe output under scorer v2 and write the score files and baselines.
+            bar_base: Optional[str] = None, n_boot: int = N_BOOT, seed: int = SEED) -> Dict[str, Any]:
+    """Re-score every stored probe output under scorer v3 and write the score files and baselines.
 
     :param paths: Build paths (default :func:`paths.load_paths`).
     :param outputs_dir: Probe outputs (default ``probe_dir/outputs``).
@@ -2056,7 +2316,8 @@ def rescore(paths: Optional[_paths.Paths] = None, outputs_dir: Optional[Path] = 
     :param out_dir: Score directory (default ``out_dir/scores_v2``).
     :param baselines_md: Markdown path (default ``out_dir/BASELINES_v2.md``).
     :param systems: ``all`` or comma-separated system labels.
-    :param base_system: Base system of the paired contrasts and re-based bars.
+    :param base_system: Base system of the paired contrasts.
+    :param bar_base: Stock system anchoring the offset bars (default ``qwen3.8-27b`` when present, else ``base_system``).
     :param n_boot: Bootstrap resamples.
     :param seed: RNG seed.
     :returns: The summary written to ``summary_v2.json``.
@@ -2101,15 +2362,17 @@ def rescore(paths: Optional[_paths.Paths] = None, outputs_dir: Optional[Path] = 
     v1_path = p.probe_dir / "scores" / "summary_clean.json"
     v1_clean = json.loads(v1_path.read_text(encoding="utf-8")) if v1_path.exists() else None
     rel = functools.partial(repo_relative, repo=p.repo)
+    eff_bar_base = bar_base or ("qwen3.8-27b" if "qwen3.8-27b" in names else base_system)
     summary: Dict[str, Any] = {
         "scorer_version": SCORER_VERSION, "prompt_version": PROBE_PROMPT_VERSION,
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "systems": names, "base_system": base_system, "n_boot": n_boot, "seed": seed,
+        "systems": names, "base_system": base_system, "bar_base_system": eff_bar_base,
+        "n_boot": n_boot, "seed": seed,
         "pairs_file": rel(pairs), "exclusions_file": rel(exclusions),
         "outputs": [rel(outputs_dir)] + [rel(d) for d in extra_dirs],
         "exclusions": {"rows": len(excl), "per_set": dict(Counter(k[0] for k in excl))},
         "scored_rows": len(scored), "kept_rows": len(kept_rows(trans)) + len(kept_rows(cat)),
-        "clean": clean, "full": full, "bars_rebased": rebased_bars(clean["translation"], base_system),
+        "clean": clean, "full": full, "bars_rebased": rebased_bars(clean["translation"], eff_bar_base),
         "notes": [
             "Opus has no S3/S4/S5 outputs on file (budget cut in the 10-18 run); its S1/S2/C1/C2 rows are scored.",
             "Copy-through and catalogue grounding re-derive the source text with the v0_2 transliteration "
@@ -2173,6 +2436,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     rs = sub.add_parser("rescore", help="re-score the stored 10-18 probe outputs")
     rs.add_argument("--systems", default="all")
     rs.add_argument("--base", default="qwen3.8-27b", help="base system of the paired contrasts")
+    rs.add_argument("--bar-base", default=None, help="stock system anchoring offset bars (default qwen3.8-27b if present)")
     rs.add_argument("--outputs", type=Path, default=None)
     rs.add_argument("--extra-outputs", type=Path, nargs="*", default=None)
     rs.add_argument("--exclusions", type=Path, default=None)
@@ -2192,7 +2456,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.cmd == "rescore":
         s = rescore(outputs_dir=args.outputs, extra_dirs=args.extra_outputs, exclusions=args.exclusions,
                     pairs=args.pairs, out_dir=args.out, baselines_md=args.baselines, systems=args.systems,
-                    base_system=args.base, n_boot=args.n_boot, seed=args.seed)
+                    base_system=args.base, bar_base=args.bar_base, n_boot=args.n_boot, seed=args.seed)
         print(json.dumps({"systems": s["systems"], "scored_rows": s["scored_rows"], "kept_rows": s["kept_rows"],
                           "bars_rebased": s["bars_rebased"]}, ensure_ascii=False, indent=1))
     else:
