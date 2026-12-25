@@ -159,12 +159,72 @@ def materialise_eval_rows(
     return rows_out, missing
 
 
+class _JinjaTokenizerAdapter:
+    """Lightweight fallback wrapper using ``tokenizers.Tokenizer`` + ``jinja2`` for newer models
+    (such as Qwen 4 ``TokenizersBackend``) unsupported by older ``transformers`` installs.
+    """
+
+    def __init__(self, tokenizer_dir: Path) -> None:
+        """Load ``tokenizer.json`` from ``tokenizer_dir``.
+
+        :param tokenizer_dir: Model directory containing ``tokenizer.json``.
+        """
+        from tokenizers import Tokenizer
+
+        self._tok = Tokenizer.from_file(str(tokenizer_dir / "tokenizer.json"))
+
+    def __call__(self, text: str, add_special_tokens: bool = False) -> Dict[str, List[int]]:
+        """Tokenize ``text`` returning ``{"input_ids": [...]}``."""
+        return {"input_ids": self._tok.encode(text, add_special_tokens=add_special_tokens).ids}
+
+    def apply_chat_template(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        chat_template: str,
+        enable_thinking: bool = False,
+        add_generation_prompt: bool = True,
+        tokenize: bool = False,
+        reasoning_effort: Optional[str] = None,
+    ) -> str:
+        """Render ``chat_template`` via Jinja2, stripping HF ``{% generation %}`` mask tags."""
+        import jinja2
+        import re as _re
+
+        cleaned = _re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", chat_template)
+        env = jinja2.Environment(trim_blocks=False, lstrip_blocks=False)
+        env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
+        env.filters["tojson"] = lambda v: json.dumps(v, ensure_ascii=False)
+        tmpl = env.from_string(cleaned)
+        kw: Dict[str, Any] = {
+            "messages": list(messages),
+            "enable_thinking": enable_thinking,
+            "add_generation_prompt": add_generation_prompt,
+        }
+        if reasoning_effort is not None:
+            kw["reasoning_effort"] = reasoning_effort
+        return tmpl.render(**kw)
+
+
+def load_eval_tokenizer(tokenizer_path: Path) -> Any:
+    """Load a local Hugging Face tokenizer, falling back to :class:`_JinjaTokenizerAdapter`.
+
+    :param tokenizer_path: Local model directory.
+    :returns: Tokenizer object supporting ``apply_chat_template`` and ``__call__``.
+    """
+    from transformers import AutoTokenizer
+
+    try:
+        return AutoTokenizer.from_pretrained(str(tokenizer_path), local_files_only=True)
+    except ValueError:
+        return _JinjaTokenizerAdapter(Path(tokenizer_path))
+
+
 def render_prompt(tokenizer: Any, template_text: str, messages: List[Dict[str, str]],
                   thinking_mode: str = "off") -> str:
     """Render system + user turns with the original Qwen chat template for raw completion.
 
-    :param tokenizer: HuggingFace tokenizer matching the served model.
-    :param template_text: Contents of ``chat_template.original.jinja``.
+    :param tokenizer: HuggingFace tokenizer (or :class:`_JinjaTokenizerAdapter`) matching the served model.
+    :param template_text: Contents of ``chat_template.original.jinja`` or ``chat_template.jinja``.
     :param messages: System and user message dicts (assistant turns excluded).
     :param thinking_mode: ``off`` (empty think block pre-filled), ``low``, or ``medium``.
     :returns: Rendered prompt string.
@@ -181,7 +241,7 @@ def render_prompt(tokenizer: Any, template_text: str, messages: List[Dict[str, s
     if thinking_mode != "off":
         kwargs["reasoning_effort"] = thinking_mode
     text = tokenizer.apply_chat_template(messages, **kwargs)
-    if thinking_mode == "off" and not text.endswith("<think>\n\n</think>\n\n"):
+    if thinking_mode == "off" and not text.endswith(("<think>\n\n</think>\n\n", "<think></think>")):
         raise ValueError("Off-mode prompt render did not end with empty <think> block")
     return text
 
@@ -242,9 +302,7 @@ def run_rows(
     os.environ.setdefault("LMS_YIELD_DIR", str(Path("logs/lms_yield").resolve()))
     os.environ.setdefault("LMS_CLI", str(Path.home() / ".lmstudio/bin/lms"))
 
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path), local_files_only=True)
+    tokenizer = load_eval_tokenizer(Path(tokenizer_path))
     template_text = Path(template_path).read_text(encoding="utf-8")
     all_rows = list(_rows.read_jsonl(rows_path))
     if limit is not None:

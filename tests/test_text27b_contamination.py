@@ -136,15 +136,19 @@ def test_w8_count_rule(index: C.NgramIndex) -> None:
 
 
 def test_share_rule_on_short_reference(index: C.NgramIndex) -> None:
-    """One shared 8-gram of a 13-gram reference is ≥ 2 % of it.
+    """Short references require ``min_share_floor`` (3 shared w8-grams) before the 2 % share rule fires.
 
     :param index: Fixture index.
     :returns: None.
     """
-    page = "intro " + " ".join(f"beta{i}" for i in range(5, 13)) + " outro"
-    hits = index.ref_hits(page)
+    page_one = "intro " + " ".join(f"beta{i}" for i in range(5, 13)) + " outro"
+    hits = index.ref_hits(page_one)
     assert hits["tgt:describe_pgp:2#w8"][0] == 1 and hits["tgt:describe_pgp:2#w8"][1] == pytest.approx(1 / 13)
-    assert index.is_leak(page)
+    assert not index.is_leak(page_one)
+    page_three = "intro " + " ".join(f"beta{i}" for i in range(5, 15)) + " outro"
+    hits3 = index.ref_hits(page_three)
+    assert hits3["tgt:describe_pgp:2#w8"][0] == 3 and hits3["tgt:describe_pgp:2#w8"][1] == pytest.approx(3 / 13)
+    assert index.is_leak(page_three)
 
 
 def test_c20_catches_respaced_edition(index: C.NgramIndex) -> None:
@@ -1166,3 +1170,29 @@ def test_f10_literature_mentions_and_f11_unmapped_rows(cworld: P.Paths, cheld: H
     v = {k: c["value"] for k, c in rep["checks"].items()}
     assert v["literature_text_mentions"] == 2 and v["unmapped_entry_rows"] == 1 and v["benchmark_text_mentions"] == 0
     assert not rep["ok"] and rep["examples"]["unmapped_entry_rows"][0]["why"] == "no_work"
+
+
+def test_min_share_floor_prevents_single_formula_drop(tmp_path: Path) -> None:
+    """Short references sharing only 1 or 2 word 8-grams do not trigger false-positive drops,
+    while sharing >= 3 word 8-grams (a genuine 10+ word overlap) still leaks.
+
+    :param tmp_path: Pytest temporary directory.
+    :returns: None.
+    """
+    short_ref = "fragment of a commercial letter sent from cairo to alexandria regarding flax prices and shipping"
+    idx = C.NgramIndex.build([("r1", "d1", short_ref)], kinds=("w8",))
+    # 1 shared w8 (8 words): 1/8 = 12.5% >= 2%, but below min_share_floor=3 -> NOT a leak
+    one_phrase = "fragment of a commercial letter sent from cairo discussing unrelated marriage terms"
+    assert not idx.is_leak(one_phrase)
+    # 2 shared w8 (9 words): still below floor=3 -> NOT a leak
+    two_phrases = "fragment of a commercial letter sent from cairo to unrelated harbor merchants"
+    assert not idx.is_leak(two_phrases)
+    # 3 shared w8 (10 words): hits floor=3 and share >= 2% -> LEAK
+    three_phrases = "fragment of a commercial letter sent from cairo to alexandria with extra notes"
+    assert idx.is_leak(three_phrases)
+    # Round-trip save/load preserves min_share_floor
+    saved = idx.save(tmp_path / "idx.npz")
+    loaded = C.NgramIndex.load(saved)
+    assert loaded.min_share_floor == idx.min_share_floor
+    assert not loaded.is_leak(one_phrase)
+    assert loaded.is_leak(three_phrases)

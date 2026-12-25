@@ -119,8 +119,11 @@ KINDS: Tuple[str, ...] = ("w8", "c20")
 DEFAULT_N: Dict[str, int] = {"w8": 8, "c20": 20}
 #: A text leaks a reference when it shares at least this many of its n-grams (per kind) ...
 DEFAULT_MIN_SHARED: Dict[str, int] = {"w8": 5, "c20": 25}
-#: ... or at least this share of them.
+#: ... or at least this share of them, provided at least :data:`DEFAULT_MIN_SHARE_FLOOR` n-grams match.
 DEFAULT_MIN_SHARE = 0.02
+#: Minimum shared n-grams required for the share rule to fire (prevents a single shared formulaic
+#: phrase on a short reference description from triggering false-positive exclusion).
+DEFAULT_MIN_SHARE_FLOOR: Dict[str, int] = {"w8": 3, "c20": 15}
 #: n-grams found in this many distinct documents are formulae (stop-listed).
 STOP_DF = 5
 #: Minimum number of (non-stop) n-grams a reference needs for the share rule to apply.
@@ -310,6 +313,7 @@ class NgramIndex:
 
     def __init__(self, n: Optional[Mapping[str, int]] = None, stop_df: int = STOP_DF,
                  min_shared: Optional[Mapping[str, int]] = None, min_share: float = DEFAULT_MIN_SHARE,
+                 min_share_floor: Optional[Mapping[str, int]] = None,
                  kinds: Sequence[str] = KINDS) -> None:
         """Create an empty index.
 
@@ -317,12 +321,14 @@ class NgramIndex:
         :param stop_df: Stop-list n-grams found in at least this many distinct documents.
         :param min_shared: Shared-gram threshold per kind.
         :param min_share: Share-of-one-reference threshold.
+        :param min_share_floor: Minimum shared-gram floor per kind before ``min_share`` can fire.
         :param kinds: Kinds indexed.
         """
         self.n = dict(DEFAULT_N, **(n or {}))
         self.stop_df = stop_df
         self.min_shared = dict(DEFAULT_MIN_SHARED, **(min_shared or {}))
         self.min_share = min_share
+        self.min_share_floor = dict(DEFAULT_MIN_SHARE_FLOOR, **(min_share_floor or {}))
         self.kinds = tuple(kinds)
         self.hashes = np.zeros(0, dtype=np.uint64)
         self.owners = np.zeros(0, dtype=np.int32)
@@ -451,7 +457,10 @@ class NgramIndex:
         :returns: True when the text leaks this reference.
         """
         r = self.refs[ri]
-        return n >= self.min_shared.get(r.kind, 5) or (r.n_grams >= MIN_REF_GRAMS and n / r.n_grams >= self.min_share)
+        floor = self.min_share_floor.get(r.kind, 3)
+        return n >= self.min_shared.get(r.kind, 5) or (
+            n >= floor and r.n_grams >= MIN_REF_GRAMS and n / r.n_grams >= self.min_share
+        )
 
     def leak_refs(self, text: Optional[str]) -> List[Tuple[str, str, int, float]]:
         """References a text leaks, worst first.
@@ -484,7 +493,8 @@ class NgramIndex:
                 "documents": len({r.doc for r in self.refs}), "background_documents": self.n_background_docs,
                 "entries": int(len(self.hashes)),
                 "stop_listed": int(len(self.stop)), "n": self.n, "stop_df": self.stop_df,
-                "min_shared": self.min_shared, "min_share": self.min_share}
+                "min_shared": self.min_shared, "min_share": self.min_share,
+                "min_share_floor": self.min_share_floor}
 
     # -------------------------------------------------------------------------------- persistence
     def save(self, path: Union[str, Path]) -> Path:
@@ -496,8 +506,8 @@ class NgramIndex:
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         header = {"n": self.n, "stop_df": self.stop_df, "min_shared": self.min_shared, "min_share": self.min_share,
-                  "kinds": list(self.kinds), "n_input_refs": self.n_input_refs,
-                  "n_background_docs": self.n_background_docs,
+                  "min_share_floor": self.min_share_floor, "kinds": list(self.kinds),
+                  "n_input_refs": self.n_input_refs, "n_background_docs": self.n_background_docs,
                   "refs": [[r.ref_id, r.doc, r.kind, r.n_grams] for r in self.refs]}
         fd, tmp = tempfile.mkstemp(prefix=f".{dest.stem}.", suffix=".npz", dir=str(dest.parent))
         os.close(fd)
@@ -516,7 +526,8 @@ class NgramIndex:
         with np.load(path) as z:
             header = json.loads(bytes(z["header"]).decode("utf-8"))
             idx = cls(n=header["n"], stop_df=header["stop_df"], min_shared=header["min_shared"],
-                      min_share=header["min_share"], kinds=header["kinds"])
+                      min_share=header["min_share"], min_share_floor=header.get("min_share_floor"),
+                      kinds=header["kinds"])
             idx.hashes, idx.owners, idx.stop = z["hashes"], z["owners"], z["stop"]
         idx.n_input_refs = header["n_input_refs"]
         idx.n_background_docs = header.get("n_background_docs", 0)

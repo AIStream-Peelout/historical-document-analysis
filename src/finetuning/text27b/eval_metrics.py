@@ -200,6 +200,8 @@ def gematria_year(tok: str) -> Optional[List[int]]:
     """
     def _descending_sum(s: str) -> Optional[int]:
         """Sum descending gematria values allowing ``תת`` / ``תתק`` and ``טו`` / ``טז``."""
+        if not s or not all(c in GEMATRIA for c in s):
+            return None
         vals = [GEMATRIA[c] for c in s]
         if len(set(s)) != len(s) and not re.search("תת|תתק", s):
             return None
